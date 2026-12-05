@@ -1,0 +1,6 @@
+anthropic
+python-telegram-bot
+python-dotenv
+requests
+pandas
+numpy
