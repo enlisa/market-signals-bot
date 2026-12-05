@@ -1,0 +1,32 @@
+
+import os
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+
+CRYPTO_SYMBOLS = [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+]
+
+FOREX_SYMBOLS = [
+    "EUR/USD",
+    "GBP/USD",
+    "EUR/GBP",
+    "USD/CHF",
+    "EUR/CHF",
+    "XAU/USD",
+]
+
+TIMEFRAMES = ["1m", "5m", "15m"]
+
+EMA_PERIODS = [20, 50, 200]
+
+RSI_PERIOD = 14
+ATR_PERIOD = 14
+
+AUTOMATIC_TRADING = False
+PAPER_TRADING = True
+
+MIN_RISK_REWARD = 2.0
