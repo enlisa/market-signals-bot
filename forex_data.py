@@ -13,16 +13,20 @@ FOREX_SYMBOLS = [
     "EUR/CHF",
 ]
 
-def get_forex_data(symbol, interval="1min", outputsize=250):
+def get_forex_data(symbol, interval="1min", outputsize=5000):
+
     api_key = os.getenv("TWELVE_DATA_API_KEY")
 
     if not api_key:
         raise ValueError("TWELVE_DATA_API_KEY is missing")
 
+    if interval != "1min":
+        raise ValueError("This module requests 1min data only")
+
     params = {
         "symbol": symbol,
-        "interval": interval,
-        "outputsize": outputsize,
+        "interval": "1min",
+        "outputsize": min(outputsize, 5000),
         "timezone": "UTC",
         "apikey": api_key,
     }
@@ -30,8 +34,9 @@ def get_forex_data(symbol, interval="1min", outputsize=250):
     response = requests.get(
         API_URL,
         params=params,
-        timeout=20
+        timeout=30
     )
+
     response.raise_for_status()
 
     data = response.json()
@@ -49,14 +54,25 @@ def get_forex_data(symbol, interval="1min", outputsize=250):
     })
 
     for column in ["open", "high", "low", "close"]:
-        df[column] = pd.to_numeric(df[column])
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
+        )
 
-    df["volume"] = 0.0
     df["open_time"] = pd.to_datetime(
-        df["open_time"], utc=True
+        df["open_time"],
+        utc=True
     )
 
-    df = df.sort_values("open_time").reset_index(drop=True)
+    df["volume"] = 0.0
+
+    df = df.dropna(
+        subset=["open_time", "open", "high", "low", "close"]
+    )
+
+    df = df.sort_values("open_time")
+    df = df.drop_duplicates("open_time")
+    df = df.reset_index(drop=True)
 
     return df[[
         "open_time",
@@ -66,3 +82,33 @@ def get_forex_data(symbol, interval="1min", outputsize=250):
         "close",
         "volume"
     ]]
+
+
+def resample_forex_data(df, timeframe):
+
+    if timeframe not in ["5min", "15min"]:
+        raise ValueError("Unsupported timeframe")
+
+    data = df.copy()
+
+    data = data.set_index("open_time")
+
+    result = data.resample(
+        timeframe,
+        label="left",
+        closed="left"
+    ).agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum"
+    })
+
+    result = result.dropna(
+        subset=["open", "high", "low", "close"]
+    )
+
+    result = result.reset_index()
+
+    return result
