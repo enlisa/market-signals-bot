@@ -11,45 +11,70 @@ from telegram.ext import (
     ContextTypes,
 )
 
+from signal_engine import scan_market
+
+
+# LOGGING
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+
 logger = logging.getLogger(__name__)
 
+
+# ENVIRONMENT VARIABLES
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-5-5")
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5")
 
-claude = Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
+claude = (
+    Anthropic(api_key=ANTHROPIC_API_KEY)
+    if ANTHROPIC_API_KEY
+    else None
+)
+
+scan_lock = asyncio.Lock()
 
 
+# START COMMAND
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Private Market Signals is online.\n"
-        "AI connection: available for testing\n"
-        "Trading: DISABLED\n\n"
+        "PRIVATE MARKET SIGNALS\n\n"
+        "System: Online\n"
+        "AI: Claude\n"
+        "Markets: BTC, ETH, SOL\n"
+        "Trading: Disabled\n\n"
         "Commands:\n"
-        "/status - Check system status\n"
-        "/testclaude - Test Claude AI"
+        "/status - System status\n"
+        "/testclaude - Test Claude AI\n"
+        "/scan - Scan the crypto market"
     )
 
 
+# STATUS COMMAND
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ai_status = "CONFIGURED" if claude else "NOT CONFIGURED"
+    ai_status = "CONNECTED" if claude else "NOT CONFIGURED"
 
     await update.message.reply_text(
-        "System status: ONLINE\n"
+        "SYSTEM STATUS\n\n"
+        "Telegram: Online\n"
         f"Claude AI: {ai_status}\n"
-        "Signal engine: Under development\n"
-        "Automatic trading: DISABLED"
+        "Signal engine: Connected\n"
+        "Markets: BTC, ETH, SOL\n"
+        "Trading: DISABLED\n"
+        "Mode: PAPER ONLY"
     )
 
 
-async def test_claude(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# CLAUDE TEST COMMAND
+async def test_claude(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
     if not claude:
         await update.message.reply_text(
-            "Claude API key is missing. Check Railway Variables."
+            "Claude API key is missing. Check Railway variables."
         )
         return
 
@@ -63,17 +88,14 @@ async def test_claude(update: Update, context: ContextTypes.DEFAULT_TYPE):
             messages=[
                 {
                     "role": "user",
-                    "content": (
-                        "Reply in English with one short sentence confirming "
-                        "that the Claude API connection is working. "
-                        "Do not provide financial advice."
-                    ),
+                    "content": "Reply briefly: Claude API connection is working."
                 }
             ],
         )
 
         answer = "\n".join(
-            block.text for block in response.content
+            block.text
+            for block in response.content
             if block.type == "text"
         )
 
@@ -84,21 +106,95 @@ async def test_claude(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         logger.exception("Claude API test failed")
         await update.message.reply_text(
-            "Claude test failed. Check Railway logs and API configuration."
+            "Claude test failed. Check Railway logs."
         )
 
 
+# MARKET SCAN COMMAND
+async def scan(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if scan_lock.locked():
+        await update.message.reply_text(
+            "A market scan is already running. Please wait."
+        )
+        return
+
+    await update.message.reply_text(
+        "Scanning BTC, ETH and SOL...\n"
+        "Please wait."
+    )
+
+    async with scan_lock:
+        try:
+            signals = await asyncio.to_thread(scan_market)
+
+            if not signals:
+                await update.message.reply_text(
+                    "No valid signals found.\n"
+                    "No trade is recommended."
+                )
+                return
+
+            for signal in signals:
+                message = (
+                    "PRIVATE MARKET SIGNAL\n\n"
+                    f"Symbol: {signal['symbol']}\n"
+                    f"Direction: {signal['direction']}\n"
+                    f"Entry: {signal['entry']}\n"
+                    f"Stop Loss: {signal['stop_loss']}\n"
+                    f"TP1: {signal['tp1']}\n"
+                    f"TP2: {signal['tp2']}\n"
+                    f"TP3: {signal['tp3']}\n"
+                    f"Risk/Reward: {signal['risk_reward']}\n"
+                    f"RSI: {signal['rsi']}\n"
+                    f"ATR: {signal['atr']}\n"
+                    f"Time: {signal['time']}\n"
+                    f"Status: {signal['status']}\n\n"
+                    "Analysis only.\n"
+                    "Manual execution only.\n"
+                    "Automatic trading: DISABLED"
+                )
+
+                await update.message.reply_text(message)
+
+        except Exception:
+            logger.exception("Market scan failed")
+
+            await update.message.reply_text(
+                "Market scan failed.\n"
+                "Check Railway deployment logs."
+            )
+
+
+# MAIN APPLICATION
 def main():
     if not TELEGRAM_TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing.")
 
-    application = Application.builder().token(TELEGRAM_TOKEN).build()
+    application = Application.builder().token(
+        TELEGRAM_TOKEN
+    ).build()
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("status", status))
-    application.add_handler(CommandHandler("testclaude", test_claude))
+    application.add_handler(
+        CommandHandler("start", start)
+    )
+
+    application.add_handler(
+        CommandHandler("status", status)
+    )
+
+    application.add_handler(
+        CommandHandler("testclaude", test_claude)
+    )
+
+    application.add_handler(
+        CommandHandler("scan", scan)
+    )
 
     logger.info("Private Market Signals bot starting...")
+
     application.run_polling()
 
 
