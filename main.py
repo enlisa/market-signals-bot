@@ -12,12 +12,12 @@ from telegram.ext import (
 )
 
 from signal_engine import scan_market
-from forex_data import get_forex_data
+from forex_signal_engine import scan_forex_market
 
 
-# ==============================
+# ==================================
 # CONFIGURATION
-# ==============================
+# ==================================
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
@@ -28,10 +28,8 @@ CLAUDE_MODEL = os.getenv(
     "claude-3-5-sonnet-20241022"
 )
 
-CRYPTO_SCAN_INTERVAL = 300       # 5 minutes
-FOREX_SCAN_INTERVAL = 900        # 15 minutes (future integration)
-
-FOREX_TEST_SYMBOL = "EUR/USD"
+CRYPTO_SCAN_INTERVAL = 300
+FOREX_SCAN_INTERVAL = 900
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -40,11 +38,6 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-
-# ==============================
-# CLAUDE CLIENT
-# ==============================
-
 claude = (
     Anthropic(api_key=ANTHROPIC_API_KEY)
     if ANTHROPIC_API_KEY
@@ -52,171 +45,251 @@ claude = (
 )
 
 
-# ==============================
-# START COMMAND
-# ==============================
+# ==================================
+# START
+# ==================================
 
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     chat_id = update.effective_chat.id
 
     chat_ids = context.application.bot_data.setdefault(
         "chat_ids", set()
     )
-
     chat_ids.add(chat_id)
 
-    message = (
-        "Private Market Signals is online.\n\n"
-        "Automatic crypto scanning: ENABLED\n"
-        "Crypto scan interval: 5 minutes\n"
-        "Forex data connection: READY FOR TESTING\n"
-        "Forex automatic signals: NOT ENABLED YET\n"
+    await update.message.reply_text(
+        "PRIVATE MARKET SIGNALS IS ONLINE\n\n"
+        "Crypto scanning: ENABLED (5 minutes)\n"
+        "Forex scanning: ENABLED (15 minutes)\n"
+        "Forex instruments: 5 pairs\n"
+        "Gold: NOT ENABLED\n"
         "Automatic trading: DISABLED\n"
-        "Trading mode: PAPER ONLY\n\n"
+        "Mode: PAPER ONLY\n\n"
         "Commands:\n"
-        "/scan - Manual crypto market scan\n"
+        "/scan - Manual crypto scan\n"
+        "/scanforex - Manual Forex scan\n"
         "/status - System status\n"
         "/testclaude - Test Claude AI\n"
         "/testforex - Test Twelve Data connection"
     )
 
-    await update.message.reply_text(message)
 
+# ==================================
+# STATUS
+# ==================================
 
-# ==============================
-# STATUS COMMAND
-# ==============================
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-async def status(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    message = (
-        "PRIVATE MARKET SIGNALS\n\n"
-        "System: ONLINE\n"
-        "Crypto scanning: ENABLED\n"
-        "Crypto interval: 5 minutes\n"
-        "Forex API: CONFIGURED"
+    forex_status = (
+        "CONNECTED"
         if TWELVE_DATA_API_KEY
-        else "Forex API: NOT CONFIGURED"
+        else "MISSING API KEY"
     )
 
-    message += (
-        "\nForex automatic signals: NOT ENABLED\n"
-        "Forex planned interval: 15 minutes\n"
+    await update.message.reply_text(
+        "PRIVATE MARKET SIGNALS\n\n"
+        "System: ONLINE\n"
+        "Crypto: ENABLED - 5 minutes\n"
+        f"Forex API: {forex_status}\n"
+        "Forex scanning: 15 minutes\n"
+        "Forex pairs: EUR/USD, GBP/USD, EUR/GBP, USD/CHF, EUR/CHF\n"
         "Gold XAU/USD: NOT ENABLED\n"
         "Automatic trading: DISABLED\n"
         "Trading mode: PAPER ONLY"
     )
 
-    await update.message.reply_text(message)
 
+# ==================================
+# CRYPTO SIGNAL FORMAT
+# ==================================
 
-# ==============================
-# FORMAT CRYPTO SIGNAL
-# ==============================
-
-def format_signal(signal):
+def format_crypto_signal(signal):
 
     return (
-        f"MARKET SIGNAL\n\n"
+        "CRYPTO MARKET SIGNAL\n\n"
         f"Symbol: {signal.get('symbol', 'N/A')}\n"
         f"Direction: {signal.get('direction', 'N/A')}\n\n"
         f"Entry: {signal.get('entry', 'N/A')}\n"
-        f"Stop Loss: {signal.get('stop_loss', 'N/A')}\n\n"
+        f"Stop Loss: {signal.get('stop_loss', 'N/A')}\n"
         f"TP1: {signal.get('tp1', 'N/A')}\n"
         f"TP2: {signal.get('tp2', 'N/A')}\n"
         f"TP3: {signal.get('tp3', 'N/A')}\n\n"
         f"Risk/Reward: {signal.get('risk_reward', 'N/A')}\n"
         f"RSI: {signal.get('rsi', 'N/A')}\n"
-        f"Status: PAPER ONLY\n"
-        f"Automatic execution: DISABLED"
+        "Status: PAPER ONLY"
     )
 
 
-# ==============================
-# CRYPTO SCANNER
-# ==============================
+# ==================================
+# FOREX SIGNAL FORMAT
+# ==================================
+
+def format_forex_signal(signal):
+
+    return (
+        "FOREX MARKET SIGNAL\n\n"
+        f"Pair: {signal.get('symbol', 'N/A')}\n"
+        f"Direction: {signal.get('direction', 'N/A')}\n\n"
+        f"Entry: {signal.get('entry', 'N/A')}\n"
+        f"Stop Loss: {signal.get('stop_loss', 'N/A')}\n"
+        f"TP1: {signal.get('tp1', 'N/A')}\n"
+        f"TP2: {signal.get('tp2', 'N/A')}\n"
+        f"TP3: {signal.get('tp3', 'N/A')}\n\n"
+        f"Risk/Reward: {signal.get('risk_reward', 'N/A')}\n"
+        f"RSI: {signal.get('rsi', 'N/A')}\n"
+        f"Trend 5m: {signal.get('trend_5m', 'N/A')}\n"
+        f"Trend 15m: {signal.get('trend_15m', 'N/A')}\n"
+        f"Time: {signal.get('time', 'N/A')}\n\n"
+        "Status: PAPER ONLY\n"
+        "Automatic trading: DISABLED"
+    )
+
+
+# ==================================
+# SEND NEW SIGNALS
+# ==================================
+
+async def send_new_signals(
+    application,
+    signals,
+    signal_type
+):
+
+    if signal_type == "crypto":
+        formatter = format_crypto_signal
+        state_key = "active_crypto_signals"
+    else:
+        formatter = format_forex_signal
+        state_key = "active_forex_signals"
+
+    active = application.bot_data.setdefault(
+        state_key, set()
+    )
+
+    current = set()
+
+    chat_ids = application.bot_data.get(
+        "chat_ids", set()
+    )
+
+    for signal in signals:
+
+        key = (
+            signal.get("symbol"),
+            signal.get("direction")
+        )
+
+        current.add(key)
+
+        if key in active:
+            continue
+
+        message = formatter(signal)
+
+        for chat_id in list(chat_ids):
+            try:
+                await application.bot.send_message(
+                    chat_id=chat_id,
+                    text=message
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to send %s signal",
+                    signal_type
+                )
+
+    application.bot_data[state_key] = current
+
+
+# ==================================
+# CRYPTO SCAN
+# ==================================
 
 async def run_crypto_scan(application):
 
     try:
         signals = await asyncio.to_thread(scan_market)
 
-        if not signals:
-            logger.info("No valid crypto signals found.")
-            return
-
-        active = application.bot_data.setdefault(
-            "active_signals", {}
-        )
-
-        current_signals = {}
-
-        chat_ids = application.bot_data.get(
-            "chat_ids", set()
-        )
-
-        for signal in signals:
-
-            key = (
-                signal.get("symbol"),
-                signal.get("direction")
+        if signals:
+            await send_new_signals(
+                application,
+                signals,
+                "crypto"
             )
-
-            current_signals[key] = True
-
-            if key in active:
-                continue
-
-            message = format_signal(signal)
-
-            for chat_id in list(chat_ids):
-                try:
-                    await application.bot.send_message(
-                        chat_id=chat_id,
-                        text=message
-                    )
-                except Exception:
-                    logger.exception(
-                        "Could not send signal to chat %s",
-                        chat_id
-                    )
-
-        application.bot_data["active_signals"] = (
-            current_signals
-        )
+        else:
+            logger.info("No crypto signals found.")
 
     except Exception:
-        logger.exception("Crypto scanning error")
+        logger.exception("Crypto scan failed")
 
 
-# ==============================
+# ==================================
+# FOREX SCAN
+# ==================================
+
+async def run_forex_scan(application):
+
+    if not TWELVE_DATA_API_KEY:
+        logger.error("Twelve Data API key is missing.")
+        return
+
+    if not application.bot_data.get("chat_ids"):
+        logger.info("No registered Telegram chats. Forex scan skipped.")
+        return
+
+    try:
+        signals = await asyncio.to_thread(
+            scan_forex_market
+        )
+
+        if signals:
+            await send_new_signals(
+                application,
+                signals,
+                "forex"
+            )
+        else:
+            logger.info("No valid Forex signals found.")
+
+    except Exception:
+        logger.exception("Forex scan failed")
+
+
+# ==================================
 # AUTOMATIC CRYPTO SCANNER
-# ==============================
+# ==================================
 
-async def automatic_scanner(application):
+async def automatic_crypto_scanner(application):
 
-    logger.info("Automatic crypto scanner started.")
+    logger.info("Crypto automatic scanner started.")
 
     while True:
-
         await run_crypto_scan(application)
-
         await asyncio.sleep(CRYPTO_SCAN_INTERVAL)
 
 
-# ==============================
-# MANUAL CRYPTO SCAN
-# ==============================
+# ==================================
+# AUTOMATIC FOREX SCANNER
+# ==================================
 
-async def scan_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def automatic_forex_scanner(application):
+
+    logger.info("Forex automatic scanner started.")
+
+    # Wait before the first automatic Forex scan
+    await asyncio.sleep(FOREX_SCAN_INTERVAL)
+
+    while True:
+        await run_forex_scan(application)
+        await asyncio.sleep(FOREX_SCAN_INTERVAL)
+
+
+# ==================================
+# MANUAL CRYPTO SCAN
+# ==================================
+
+async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "Scanning BTC, ETH and SOL...\nPlease wait."
@@ -227,94 +300,117 @@ async def scan_command(
 
         if not signals:
             await update.message.reply_text(
-                "No valid signals found.\n"
+                "No valid crypto signals found.\n"
                 "No trade is recommended."
             )
             return
 
         for signal in signals:
             await update.message.reply_text(
-                format_signal(signal)
+                format_crypto_signal(signal)
             )
 
     except Exception:
-        logger.exception("Manual scan failed")
+        logger.exception("Manual crypto scan failed")
 
         await update.message.reply_text(
-            "Market scan failed. Check system logs."
+            "Crypto scan failed. Check Railway logs."
         )
 
 
-# ==============================
-# TEST FOREX API
-# ==============================
+# ==================================
+# MANUAL FOREX SCAN
+# ==================================
 
-async def test_forex(
+async def scan_forex_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
 
     if not TWELVE_DATA_API_KEY:
         await update.message.reply_text(
-            "Twelve Data API key is missing.\n"
-            "Check TWELVE_DATA_API_KEY in Railway Variables."
+            "Twelve Data API key is missing."
         )
         return
 
     await update.message.reply_text(
-        "Testing Twelve Data connection for EUR/USD...\n"
-        "Please wait."
+        "Scanning five Forex pairs...\n"
+        "This uses up to five API credits. Please wait."
     )
 
     try:
+        signals = await asyncio.to_thread(
+            scan_forex_market
+        )
+
+        if not signals:
+            await update.message.reply_text(
+                "No valid Forex signals found.\n"
+                "No trade is recommended."
+            )
+            return
+
+        for signal in signals:
+            await update.message.reply_text(
+                format_forex_signal(signal)
+            )
+
+    except Exception:
+        logger.exception("Manual Forex scan failed")
+
+        await update.message.reply_text(
+            "Forex scan failed. Check Railway logs."
+        )
+
+
+# ==================================
+# TEST FOREX API
+# ==================================
+
+async def test_forex(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    if not TWELVE_DATA_API_KEY:
+        await update.message.reply_text(
+            "Twelve Data API key is missing."
+        )
+        return
+
+    await update.message.reply_text(
+        "Testing Twelve Data connection..."
+    )
+
+    try:
+        from forex_data import get_forex_data
+
         df = await asyncio.to_thread(
             get_forex_data,
-            FOREX_TEST_SYMBOL,
+            "EUR/USD",
             "1min",
             250
         )
 
-        if df is None or df.empty:
-            await update.message.reply_text(
-                "No Forex data received."
-            )
-            return
-
         latest = df.iloc[-1]
 
-        message = (
+        await update.message.reply_text(
             "TWELVE DATA CONNECTION: SUCCESS\n\n"
             "Symbol: EUR/USD\n"
-            f"Latest candle: {latest['open_time']}\n"
-            f"Open: {latest['open']}\n"
-            f"High: {latest['high']}\n"
-            f"Low: {latest['low']}\n"
-            f"Close: {latest['close']}\n\n"
-            f"Candles received: {len(df)}\n"
-            "Automatic Forex signals: NOT ENABLED YET\n"
-            "Trading: PAPER ONLY"
+            f"Close: {latest['close']}\n"
+            f"Candles received: {len(df)}"
         )
 
-        await update.message.reply_text(message)
-
-    except Exception as error:
-
-        logger.exception("Forex API test failed")
+    except Exception:
+        logger.exception("Twelve Data test failed")
 
         await update.message.reply_text(
-            "FOREX API TEST FAILED\n\n"
-            f"Error: {str(error)[:700]}"
+            "Forex API test failed. Check Railway logs."
         )
 
 
-# ==============================
+# ==================================
 # TEST CLAUDE
-# ==============================
+# ==================================
 
-async def test_claude(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def test_claude(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not claude:
         await update.message.reply_text(
@@ -340,41 +436,43 @@ async def test_claude(
             )
         )
 
-        answer = response.content[0].text
-
-        await update.message.reply_text(answer)
+        await update.message.reply_text(
+            response.content[0].text
+        )
 
     except Exception:
-        logger.exception("Claude API test failed")
+        logger.exception("Claude test failed")
 
         await update.message.reply_text(
             "Claude API test failed. Check Railway logs."
         )
 
 
-# ==============================
-# POST INITIALIZATION
-# ==============================
+# ==================================
+# INITIALIZATION
+# ==================================
 
 async def post_init(application):
 
     application.create_task(
-        automatic_scanner(application)
+        automatic_crypto_scanner(application)
     )
 
-    logger.info("Application initialized.")
+    application.create_task(
+        automatic_forex_scanner(application)
+    )
+
+    logger.info("All scanners initialized.")
 
 
-# ==============================
+# ==================================
 # MAIN
-# ==============================
+# ==================================
 
 def main():
 
     if not TELEGRAM_TOKEN:
-        raise ValueError(
-            "TELEGRAM_BOT_TOKEN is missing."
-        )
+        raise ValueError("TELEGRAM_BOT_TOKEN is missing.")
 
     application = (
         Application.builder()
@@ -383,25 +481,12 @@ def main():
         .build()
     )
 
-    application.add_handler(
-        CommandHandler("start", start)
-    )
-
-    application.add_handler(
-        CommandHandler("status", status)
-    )
-
-    application.add_handler(
-        CommandHandler("scan", scan_command)
-    )
-
-    application.add_handler(
-        CommandHandler("testclaude", test_claude)
-    )
-
-    application.add_handler(
-        CommandHandler("testforex", test_forex)
-    )
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("status", status))
+    application.add_handler(CommandHandler("scan", scan_command))
+    application.add_handler(CommandHandler("scanforex", scan_forex_command))
+    application.add_handler(CommandHandler("testforex", test_forex))
+    application.add_handler(CommandHandler("testclaude", test_claude))
 
     logger.info("Private Market Signals starting...")
 
