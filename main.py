@@ -4,7 +4,7 @@ import asyncio
 import logging
 import sqlite3
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 from anthropic import Anthropic
 from telegram import Update
@@ -19,6 +19,7 @@ from forex_signal_engine import scan_forex_market
 
 from signal_tracker import (
     DB_PATH,
+    initialize_tracker,
     register_signal,
     get_open_signals,
     update_signal,
@@ -39,12 +40,20 @@ TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 
 CLAUDE_MODEL = os.getenv(
     "CLAUDE_MODEL",
-    "claude-3-5-sonnet-20241022"
+    "claude-3-5-sonnet-20241022",
 )
 
-CRYPTO_SCAN_INTERVAL = 300       # 5 minutes
-FOREX_SCAN_INTERVAL = 900        # 15 minutes
-CRYPTO_MONITOR_INTERVAL = 60     # 1 minute
+CRYPTO_SCAN_INTERVAL = 300
+CRYPTO_MONITOR_INTERVAL = 60
+
+FOREX_SCAN_INTERVAL = 1800
+FOREX_MONITOR_INTERVAL = 900
+
+CRYPTO_SYMBOLS = [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+]
 
 FOREX_SYMBOLS = [
     "EUR/USD",
@@ -54,18 +63,12 @@ FOREX_SYMBOLS = [
     "EUR/CHF",
 ]
 
-CRYPTO_SYMBOLS = [
-    "BTCUSDT",
-    "ETHUSDT",
-    "SOLUSDT",
-]
-
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("MarketScope")
 
 claude = (
     Anthropic(api_key=ANTHROPIC_API_KEY)
@@ -75,78 +78,110 @@ claude = (
 
 
 # =========================================================
-# PERSISTENT TELEGRAM SUBSCRIBERS
+# DATABASE: TELEGRAM SUBSCRIBERS
 # =========================================================
 
 def initialize_subscribers():
-    with sqlite3.connect(DB_PATH) as connection:
-        connection.execute("""
+    with sqlite3.connect(DB_PATH, timeout=30) as db:
+        db.execute("""
             CREATE TABLE IF NOT EXISTS subscribers (
                 chat_id INTEGER PRIMARY KEY,
                 created_at TEXT NOT NULL
             )
         """)
-        connection.commit()
+        db.commit()
 
 
 def save_subscriber(chat_id):
-    with sqlite3.connect(DB_PATH) as connection:
-        connection.execute(
-            """
-            INSERT OR IGNORE INTO subscribers (chat_id, created_at)
-            VALUES (?, ?)
-            """,
-            (
+    with sqlite3.connect(DB_PATH, timeout=30) as db:
+        db.execute("""
+            INSERT OR IGNORE INTO subscribers (
                 chat_id,
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
-        connection.commit()
+                created_at
+            )
+            VALUES (?, ?)
+        """, (
+            chat_id,
+            datetime.now(timezone.utc).isoformat(),
+        ))
+        db.commit()
 
 
 def get_subscribers():
-    with sqlite3.connect(DB_PATH) as connection:
-        rows = connection.execute(
-            "SELECT chat_id FROM subscribers"
-        ).fetchall()
+    with sqlite3.connect(DB_PATH, timeout=30) as db:
+        rows = db.execute("""
+            SELECT chat_id
+            FROM subscribers
+        """).fetchall()
 
     return [row[0] for row in rows]
+
+
+# =========================================================
+# TELEGRAM NOTIFICATIONS
+# =========================================================
+
+async def broadcast_message(application, message):
+    chat_ids = get_subscribers()
+
+    for chat_id in chat_ids:
+        try:
+            await application.bot.send_message(
+                chat_id=chat_id,
+                text=message,
+            )
+
+        except Exception:
+            logger.exception(
+                "Telegram delivery failed for chat %s",
+                chat_id,
+            )
 
 
 # =========================================================
 # TELEGRAM COMMANDS
 # =========================================================
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     chat_id = update.effective_chat.id
+
     save_subscriber(chat_id)
 
     await update.message.reply_text(
-        "MarketScope is active.\n\n"
-        "Real-time market analysis and technical signals.\n"
-        "Mode: PAPER ONLY\n"
+        "MARKETSCOPE\n\n"
+        "Market analysis and technical signals.\n\n"
+        "System: ACTIVE\n"
+        "Trading mode: PAPER ONLY\n"
         "Automatic trading: DISABLED\n\n"
-        "Commands:\n"
+        "COMMANDS\n"
         "/status - System status\n"
-        "/scan - Scan crypto markets\n"
-        "/scanforex - Scan Forex markets\n"
+        "/scan - Scan Crypto\n"
+        "/scanforex - Scan Forex\n"
         "/testforex - Test Forex API\n"
         "/testclaude - Test Claude API\n"
-        "/performance - Signal performance"
+        "/performance - Signal statistics"
     )
 
 
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def status(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     await update.message.reply_text(
         "MARKETSCOPE STATUS\n\n"
-        "Crypto: ENABLED\n"
-        "Crypto scan interval: 5 minutes\n"
-        "Crypto monitoring: 1 minute\n\n"
-        "Forex: ENABLED\n"
-        "Forex scan interval: 15 minutes\n"
-        "Forex pairs: 5\n"
-        "Gold: NOT ENABLED\n\n"
+        "CRYPTO\n"
+        "Pairs: BTC, ETH, SOL\n"
+        "Scanning: Every 5 minutes\n"
+        "Monitoring: Every 1 minute\n\n"
+        "FOREX\n"
+        "Pairs: 5\n"
+        "Scanning: Every 30 minutes\n"
+        "Monitoring: Every 15 minutes\n\n"
         "Signal tracking: ENABLED\n"
+        "Database: SQLite\n"
         "Automatic trading: DISABLED\n"
         "Mode: PAPER ONLY"
     )
@@ -157,12 +192,10 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =========================================================
 
 def format_crypto_signal(signal):
-    direction = signal["direction"]
-
     return (
         "MARKETSCOPE CRYPTO SIGNAL\n\n"
         f"Symbol: {signal['symbol']}\n"
-        f"Direction: {direction}\n\n"
+        f"Direction: {signal['direction']}\n\n"
         f"Entry: {signal['entry']}\n"
         f"Stop Loss: {signal['stop_loss']}\n\n"
         f"TP1: {signal['tp1']}\n"
@@ -186,7 +219,7 @@ def format_forex_signal(signal):
         f"TP2: {signal['tp2']}\n"
         f"TP3: {signal['tp3']}\n\n"
         f"RSI: {signal['rsi']}\n"
-        f"Risk/Reward: {signal['risk_reward']}\n\n"
+        f"Risk/Reward: {signal['risk_reward']}\n"
         f"15m trend: {signal.get('trend_15m', 'N/A')}\n"
         f"5m trend: {signal.get('trend_5m', 'N/A')}\n\n"
         "Entry validity: 15 minutes\n"
@@ -195,21 +228,16 @@ def format_forex_signal(signal):
 
 
 # =========================================================
-# SIGNAL REGISTRATION AND NOTIFICATIONS
+# SIGNAL REGISTRATION
 # =========================================================
 
-def has_open_signal(symbol):
-    try:
-        open_signals = get_open_signals()
+def has_open_signal(symbol, market):
+    open_signals = get_open_signals(market)
 
-        return any(
-            item.get("symbol") == symbol
-            for item in open_signals
-        )
-
-    except Exception:
-        logger.exception("Could not check existing signals")
-        return False
+    return any(
+        item["symbol"] == symbol
+        for item in open_signals
+    )
 
 
 def register_new_signals(signals, market):
@@ -218,57 +246,59 @@ def register_new_signals(signals, market):
     for signal in signals:
         symbol = signal["symbol"]
 
-        if has_open_signal(symbol):
-            logger.info(
-                "Skipping %s: an open signal already exists",
-                symbol,
-            )
-            continue
-
         try:
-            register_signal(signal, market)
-            registered.append(signal)
+            if has_open_signal(symbol, market):
+                logger.info(
+                    "Skipping %s: an open %s signal already exists",
+                    symbol,
+                    market,
+                )
+                continue
+
+            signal_id = register_signal(
+                signal,
+                market,
+            )
+
+            if signal_id:
+                registered.append(signal)
+
+                logger.info(
+                    "Registered %s signal for %s: ID %s",
+                    market,
+                    symbol,
+                    signal_id,
+                )
 
         except Exception:
             logger.exception(
-                "Could not register signal for %s",
+                "Signal registration failed for %s",
                 symbol,
             )
 
     return registered
 
 
-async def broadcast_message(application, message):
-    chat_ids = get_subscribers()
-
-    for chat_id in chat_ids:
-        try:
-            await application.bot.send_message(
-                chat_id=chat_id,
-                text=message,
-            )
-        except Exception:
-            logger.exception(
-                "Could not send Telegram message to %s",
-                chat_id,
-            )
-
-
 # =========================================================
-# CRYPTO SCANNING
+# CRYPTO SCANNER
 # =========================================================
 
-async def run_crypto_scan(context: ContextTypes.DEFAULT_TYPE):
-    logger.info("Starting crypto scan")
+async def run_crypto_scan(
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    logger.info("Starting scheduled Crypto scan")
 
     try:
-        signals = await asyncio.to_thread(scan_market)
+        signals = await asyncio.to_thread(
+            scan_market
+        )
 
         if not signals:
-            logger.info("No new crypto signals")
+            logger.info("No Crypto signals found")
             return
 
-        new_signals = register_new_signals(
+        new_signals = await asyncio.to_thread(
+            register_new_signals,
             signals,
             "CRYPTO",
         )
@@ -280,28 +310,33 @@ async def run_crypto_scan(context: ContextTypes.DEFAULT_TYPE):
             )
 
     except Exception:
-        logger.exception("Crypto scan failed")
+        logger.exception("Scheduled Crypto scan failed")
 
 
 # =========================================================
-# FOREX SCANNING
+# FOREX SCANNER
 # =========================================================
 
-async def run_forex_scan(context: ContextTypes.DEFAULT_TYPE):
+async def run_forex_scan(
+    context: ContextTypes.DEFAULT_TYPE,
+):
     if not TWELVE_DATA_API_KEY:
         logger.warning("Twelve Data API key is missing")
         return
 
-    logger.info("Starting Forex scan")
+    logger.info("Starting scheduled Forex scan")
 
     try:
-        signals = await asyncio.to_thread(scan_forex_market)
+        signals = await asyncio.to_thread(
+            scan_forex_market
+        )
 
         if not signals:
-            logger.info("No new Forex signals")
+            logger.info("No Forex signals found")
             return
 
-        new_signals = register_new_signals(
+        new_signals = await asyncio.to_thread(
+            register_new_signals,
             signals,
             "FOREX",
         )
@@ -313,11 +348,65 @@ async def run_forex_scan(context: ContextTypes.DEFAULT_TYPE):
             )
 
     except Exception:
-        logger.exception("Forex scan failed")
+        logger.exception("Scheduled Forex scan failed")
 
 
 # =========================================================
-# CRYPTO SIGNAL MONITORING
+# CANDLE PROCESSING
+# =========================================================
+
+def process_candle_for_signal(signal, candle):
+    return update_signal(
+        signal["id"],
+        float(candle["high"]),
+        float(candle["low"]),
+        candle["open_time"],
+    )
+
+
+def notify_signal_events(application, symbol, events):
+    return broadcast_signal_events(
+        application,
+        symbol,
+        events,
+    )
+
+
+async def broadcast_signal_events(
+    application,
+    symbol,
+    events,
+):
+    for event in events:
+        event_type = event["type"]
+
+        messages = {
+            "ENTRY_REACHED": "ENTRY REACHED",
+            "TP1": "TAKE PROFIT 1 REACHED",
+            "TP2": "TAKE PROFIT 2 REACHED",
+            "TP3": "TAKE PROFIT 3 REACHED - SIGNAL CLOSED",
+            "STOP_LOSS": "STOP LOSS REACHED - SIGNAL CLOSED",
+            "EXPIRED": "ENTRY NOT REACHED - SIGNAL EXPIRED",
+        }
+
+        description = messages.get(
+            event_type,
+            event_type,
+        )
+
+        await broadcast_message(
+            application,
+            (
+                "MARKETSCOPE SIGNAL UPDATE\n\n"
+                f"Symbol: {symbol}\n"
+                f"Event: {description}\n\n"
+                "Mode: PAPER ONLY"
+            ),
+        )
+
+
+# =========================================================
+# CRYPTO MONITOR
 # =========================================================
 
 def get_closed_crypto_candles(symbol):
@@ -334,34 +423,29 @@ def get_closed_crypto_candles(symbol):
         timezone.utc
     ).replace(second=0, microsecond=0)
 
-    df = df[df["open_time"] < current_minute].copy()
+    df = df[
+        df["open_time"] < current_minute
+    ].copy()
 
-    return df
-
-
-def process_signal_candle(signal, candle):
-    candle_time = candle["open_time"]
-
-    return update_signal(
-        signal["id"],
-        candle_time,
-        float(candle["high"]),
-        float(candle["low"]),
-    )
+    return df.sort_values("open_time")
 
 
-async def run_crypto_monitor(context: ContextTypes.DEFAULT_TYPE):
+async def run_crypto_monitor(
+    context: ContextTypes.DEFAULT_TYPE,
+):
     try:
-        open_signals = get_open_signals()
+        open_signals = await asyncio.to_thread(
+            get_open_signals,
+            "CRYPTO",
+        )
 
         if not open_signals:
             return
 
-        symbols = list({
+        symbols = {
             signal["symbol"]
             for signal in open_signals
-            if signal.get("market") == "CRYPTO"
-        })
+        }
 
         for symbol in symbols:
             candles = await asyncio.to_thread(
@@ -374,16 +458,17 @@ async def run_crypto_monitor(context: ContextTypes.DEFAULT_TYPE):
 
             symbol_signals = [
                 signal for signal in open_signals
-                if signal.get("symbol") == symbol
-                and signal.get("market") == "CRYPTO"
+                if signal["symbol"] == symbol
             ]
 
             for signal in symbol_signals:
-                last_time = signal.get("last_candle_time")
+                last_time = signal.get(
+                    "last_candle_time"
+                )
 
                 if last_time:
                     last_time = datetime.fromisoformat(
-                        last_time
+                        last_time.replace("Z", "+00:00")
                     )
 
                     if last_time.tzinfo is None:
@@ -391,41 +476,180 @@ async def run_crypto_monitor(context: ContextTypes.DEFAULT_TYPE):
                             tzinfo=timezone.utc
                         )
 
-                    pending = candles[
+                    pending_candles = candles[
                         candles["open_time"] > last_time
                     ]
+
                 else:
-                    pending = candles[
-                        candles["open_time"]
-                        > datetime.fromisoformat(
-                            signal["signal_time"]
+                    signal_time = datetime.fromisoformat(
+                        signal["signal_time"].replace(
+                            "Z",
+                            "+00:00",
                         )
+                    )
+
+                    if signal_time.tzinfo is None:
+                        signal_time = signal_time.replace(
+                            tzinfo=timezone.utc
+                        )
+
+                    pending_candles = candles[
+                        candles["open_time"] > signal_time
                     ]
 
-                for _, candle in pending.iterrows():
-                    event = await asyncio.to_thread(
-                        process_signal_candle,
+                for _, candle in pending_candles.iterrows():
+                    events = await asyncio.to_thread(
+                        process_candle_for_signal,
                         signal,
                         candle,
                     )
 
-                    if event:
-                        await broadcast_message(
+                    if events:
+                        await broadcast_signal_events(
                             context.application,
-                            (
-                                "MARKETSCOPE SIGNAL UPDATE\n\n"
-                                f"Symbol: {symbol}\n"
-                                f"Event: {event}\n"
-                                "Mode: PAPER ONLY"
-                            ),
+                            symbol,
+                            events,
                         )
+
+                    if any(
+                        event["type"] in (
+                            "STOP_LOSS",
+                            "TP3",
+                            "EXPIRED",
+                        )
+                        for event in events
+                    ):
+                        break
 
     except Exception:
         logger.exception("Crypto monitoring failed")
 
 
 # =========================================================
-# MANUAL COMMANDS
+# FOREX MONITOR
+# =========================================================
+
+def get_closed_forex_candles(symbol):
+    df = get_forex_data(
+        symbol=symbol,
+        interval="1min",
+        outputsize=5000,
+    )
+
+    if df.empty:
+        return df
+
+    current_minute = datetime.now(
+        timezone.utc
+    ).replace(second=0, microsecond=0)
+
+    df = df[
+        df["open_time"] < current_minute
+    ].copy()
+
+    return df.sort_values("open_time")
+
+
+async def run_forex_monitor(
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    if not TWELVE_DATA_API_KEY:
+        return
+
+    try:
+        open_signals = await asyncio.to_thread(
+            get_open_signals,
+            "FOREX",
+        )
+
+        if not open_signals:
+            return
+
+        symbols = {
+            signal["symbol"]
+            for signal in open_signals
+        }
+
+        for symbol in symbols:
+            candles = await asyncio.to_thread(
+                get_closed_forex_candles,
+                symbol,
+            )
+
+            if candles.empty:
+                continue
+
+            symbol_signals = [
+                signal for signal in open_signals
+                if signal["symbol"] == symbol
+            ]
+
+            for signal in symbol_signals:
+                last_time = signal.get(
+                    "last_candle_time"
+                )
+
+                if last_time:
+                    last_time = datetime.fromisoformat(
+                        last_time.replace("Z", "+00:00")
+                    )
+
+                    if last_time.tzinfo is None:
+                        last_time = last_time.replace(
+                            tzinfo=timezone.utc
+                        )
+
+                    pending_candles = candles[
+                        candles["open_time"] > last_time
+                    ]
+
+                else:
+                    signal_time = datetime.fromisoformat(
+                        signal["signal_time"].replace(
+                            "Z",
+                            "+00:00",
+                        )
+                    )
+
+                    if signal_time.tzinfo is None:
+                        signal_time = signal_time.replace(
+                            tzinfo=timezone.utc
+                        )
+
+                    pending_candles = candles[
+                        candles["open_time"] > signal_time
+                    ]
+
+                for _, candle in pending_candles.iterrows():
+                    events = await asyncio.to_thread(
+                        process_candle_for_signal,
+                        signal,
+                        candle,
+                    )
+
+                    if events:
+                        await broadcast_signal_events(
+                            context.application,
+                            symbol,
+                            events,
+                        )
+
+                    if any(
+                        event["type"] in (
+                            "STOP_LOSS",
+                            "TP3",
+                            "EXPIRED",
+                        )
+                        for event in events
+                    ):
+                        break
+
+    except Exception:
+        logger.exception("Forex monitoring failed")
+
+
+# =========================================================
+# MANUAL CRYPTO SCAN
 # =========================================================
 
 async def manual_crypto_scan(
@@ -433,19 +657,22 @@ async def manual_crypto_scan(
     context: ContextTypes.DEFAULT_TYPE,
 ):
     await update.message.reply_text(
-        "Starting crypto scan..."
+        "Starting Crypto scan..."
     )
 
     try:
-        signals = await asyncio.to_thread(scan_market)
+        signals = await asyncio.to_thread(
+            scan_market
+        )
 
         if not signals:
             await update.message.reply_text(
-                "No crypto signals found."
+                "No Crypto signals found."
             )
             return
 
-        new_signals = register_new_signals(
+        new_signals = await asyncio.to_thread(
+            register_new_signals,
             signals,
             "CRYPTO",
         )
@@ -462,11 +689,16 @@ async def manual_crypto_scan(
             )
 
     except Exception as error:
-        logger.exception("Manual crypto scan failed")
+        logger.exception("Manual Crypto scan failed")
+
         await update.message.reply_text(
             f"Crypto scan error: {error}"
         )
 
+
+# =========================================================
+# MANUAL FOREX SCAN
+# =========================================================
 
 async def manual_forex_scan(
     update: Update,
@@ -493,7 +725,8 @@ async def manual_forex_scan(
             )
             return
 
-        new_signals = register_new_signals(
+        new_signals = await asyncio.to_thread(
+            register_new_signals,
             signals,
             "FOREX",
         )
@@ -511,10 +744,15 @@ async def manual_forex_scan(
 
     except Exception as error:
         logger.exception("Manual Forex scan failed")
+
         await update.message.reply_text(
             f"Forex scan error: {error}"
         )
 
+
+# =========================================================
+# FOREX API TEST
+# =========================================================
 
 async def test_forex(
     update: Update,
@@ -540,19 +778,24 @@ async def test_forex(
             )
             return
 
-        last_price = float(df.iloc[-1]["close"])
+        price = float(df.iloc[-1]["close"])
 
         await update.message.reply_text(
             "Forex API connection successful.\n\n"
-            f"EUR/USD latest price: {last_price}"
+            f"EUR/USD latest price: {price}"
         )
 
     except Exception as error:
         logger.exception("Forex API test failed")
+
         await update.message.reply_text(
             f"Forex API error: {error}"
         )
 
+
+# =========================================================
+# CLAUDE API TEST
+# =========================================================
 
 async def test_claude(
     update: Update,
@@ -572,7 +815,10 @@ async def test_claude(
                 messages=[
                     {
                         "role": "user",
-                        "content": "Reply with: MarketScope Claude test successful."
+                        "content": (
+                            "Reply with: "
+                            "MarketScope Claude test successful."
+                        ),
                     }
                 ],
             )
@@ -584,13 +830,14 @@ async def test_claude(
 
     except Exception as error:
         logger.exception("Claude API test failed")
+
         await update.message.reply_text(
             f"Claude API error: {error}"
         )
 
 
 # =========================================================
-# PERFORMANCE COMMAND
+# PERFORMANCE
 # =========================================================
 
 async def performance(
@@ -602,27 +849,23 @@ async def performance(
             get_performance
         )
 
-        if not stats:
-            await update.message.reply_text(
-                "No performance data available yet."
-            )
-            return
-
         message = (
             "MARKETSCOPE PERFORMANCE\n\n"
-            f"Total signals: {stats.get('total', 0)}\n"
-            f"TP3 wins: {stats.get('wins', 0)}\n"
-            f"Stop losses: {stats.get('losses', 0)}\n"
-            f"Expired: {stats.get('expired', 0)}\n"
-            f"Win rate: {stats.get('win_rate', 0)}%\n\n"
-            "Note: A win is counted only when TP3 is reached.\n"
-            "Results are simulated tracking, not verified live execution."
+            f"Closed signals: {stats['closed']}\n"
+            f"TP3 wins: {stats['tp3']}\n"
+            f"Stop losses: {stats['stop_loss']}\n"
+            f"Expired before entry: {stats['expired']}\n"
+            f"Open signals: {stats['open']}\n"
+            f"Win rate: {stats['win_rate']}%\n\n"
+            "A win is counted only when TP3 is reached.\n"
+            "Results are simulated, not verified live execution."
         )
 
         await update.message.reply_text(message)
 
     except Exception as error:
         logger.exception("Performance request failed")
+
         await update.message.reply_text(
             f"Performance error: {error}"
         )
@@ -633,15 +876,27 @@ async def performance(
 # =========================================================
 
 async def post_init(application: Application):
+    initialize_tracker()
     initialize_subscribers()
 
-    logger.info("MarketScope initialized")
+    if application.job_queue is None:
+        raise RuntimeError(
+            "JobQueue is unavailable. "
+            "Install python-telegram-bot[job-queue]."
+        )
 
     application.job_queue.run_repeating(
         run_crypto_scan,
         interval=CRYPTO_SCAN_INTERVAL,
         first=10,
         name="crypto_scan",
+    )
+
+    application.job_queue.run_repeating(
+        run_crypto_monitor,
+        interval=CRYPTO_MONITOR_INTERVAL,
+        first=60,
+        name="crypto_monitor",
     )
 
     application.job_queue.run_repeating(
@@ -652,13 +907,13 @@ async def post_init(application: Application):
     )
 
     application.job_queue.run_repeating(
-        run_crypto_monitor,
-        interval=CRYPTO_MONITOR_INTERVAL,
-        first=60,
-        name="crypto_monitor",
+        run_forex_monitor,
+        interval=FOREX_MONITOR_INTERVAL,
+        first=120,
+        name="forex_monitor",
     )
 
-    logger.info("Scheduled jobs registered")
+    logger.info("MarketScope scheduled jobs initialized")
 
 
 # =========================================================
@@ -706,7 +961,7 @@ def main():
         CommandHandler("performance", performance)
     )
 
-    logger.info("Starting MarketScope bot")
+    logger.info("Starting MarketScope")
 
     application.run_polling()
 
