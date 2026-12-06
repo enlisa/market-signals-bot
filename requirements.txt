@@ -1,7 +1,6 @@
 
-anthropic
-python-telegram-bot[job-queue]
-python-dotenv
-requests
-pandas
-numpy
+python-telegram-bot[job-queue]>=20,<23
+python-dotenv>=1,<2
+requests>=2.31,<3
+pandas>=2,<4
+numpy>=1.24,<3
