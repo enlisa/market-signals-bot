@@ -115,7 +115,7 @@ def format_signal(signal, market):
     validity = 15
 
     return (
-        f"MARKETSCOPE | {market}\n\n"
+        f"📊 MARKETSCOPE | {market}\n\n"
         f"Symbol: {signal['symbol']}\n"
         f"Direction: {signal['direction']}\n\n"
         f"Entry: {format_price(signal['entry'])}\n"
@@ -136,12 +136,12 @@ def format_event(event):
     event_type = event["type"]
 
     messages = {
-        "ENTRY_REACHED": "ENTRY REACHED",
-        "TP1": "TAKE PROFIT 1 REACHED",
-        "TP2": "TAKE PROFIT 2 REACHED",
-        "TP3": "TAKE PROFIT 3 REACHED",
-        "STOP_LOSS": "STOP LOSS REACHED",
-        "EXPIRED": "SIGNAL EXPIRED - ENTRY NOT REACHED",
+        "ENTRY_REACHED": "🟡 ENTRY REACHED",
+        "TP1": "🔵 TAKE PROFIT 1 REACHED",
+        "TP2": "🔵 TAKE PROFIT 2 REACHED",
+        "TP3": "🟢 WIN — TAKE PROFIT 3 REACHED",
+        "STOP_LOSS": "🔴 LOSS — STOP LOSS REACHED",
+        "EXPIRED": "🟠 EXPIRED — ENTRY NOT REACHED",
     }
 
     title = messages.get(event_type, event_type)
@@ -162,7 +162,7 @@ def format_event(event):
         )
 
     return (
-        f"MARKETSCOPE | {signal['market']}\n\n"
+        f"📊 MARKETSCOPE | {signal['market']}\n\n"
         f"{title}\n\n"
         f"Symbol: {signal['symbol']}\n"
         f"Direction: {signal['direction']}"
@@ -699,15 +699,15 @@ async def performance_command(
             return (
                 f"{name}\n"
                 f"Closed: {stats['closed']}\n"
-                f"TP3 wins: {stats['tp3']}\n"
-                f"Stop Loss: {stats['stop_loss']}\n"
-                f"Expired: {stats['expired']}\n"
-                f"Open: {stats['open']}\n"
+                f"🟢 TP3 wins: {stats['tp3']}\n"
+                f"🔴 Stop Loss: {stats['stop_loss']}\n"
+                f"🟠 Expired: {stats['expired']}\n"
+                f"🔵 Open: {stats['open']}\n"
                 f"Win rate: {stats['win_rate']}%\n"
             )
 
         message = (
-            "MARKETSCOPE PERFORMANCE\n\n"
+            "📊 MARKETSCOPE PERFORMANCE\n\n"
             + section("ALL MARKETS", total)
             + "\n"
             + section("CRYPTO", crypto)
