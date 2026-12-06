@@ -36,11 +36,11 @@ from signal_tracker import (
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 
-CRYPTO_SCAN_INTERVAL = 300       # 5 minutes
-FOREX_SCAN_INTERVAL = 900        # 15 minutes
+CRYPTO_SCAN_INTERVAL = 300
+FOREX_SCAN_INTERVAL = 900
 
-CRYPTO_MONITOR_INTERVAL = 60     # 1 minute
-FOREX_MONITOR_INTERVAL = 1800    # 30 minutes
+CRYPTO_MONITOR_INTERVAL = 60
+FOREX_MONITOR_INTERVAL = 1800
 
 CRYPTO_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
@@ -111,8 +111,42 @@ def format_price(value):
     return f"{value:.8f}"
 
 
+def format_score_info(signal):
+    score = signal.get("quality_score")
+
+    if score is None:
+        score_text = "Quality Score: N/A"
+    else:
+        score_text = f"Quality Score: {score}/100"
+
+    breakdown = signal.get("score_breakdown")
+
+    if not breakdown:
+        return score_text
+
+    lines = [score_text, "Score breakdown:"]
+
+    if isinstance(breakdown, dict):
+        for name, value in breakdown.items():
+            if isinstance(value, (int, float)):
+                lines.append(f"• {name}: {value}")
+            else:
+                lines.append(f"• {name}: {value}")
+
+    elif isinstance(breakdown, list):
+        for item in breakdown:
+            lines.append(f"• {item}")
+
+    else:
+        lines.append(str(breakdown))
+
+    return "\n".join(lines)
+
+
 def format_signal(signal, market):
     validity = 15
+
+    score_info = format_score_info(signal)
 
     return (
         f"📊 MARKETSCOPE | {market}\n\n"
@@ -125,8 +159,11 @@ def format_signal(signal, market):
         f"TP3: {format_price(signal['tp3'])}\n\n"
         f"Risk/Reward: {signal.get('risk_reward', 2.0)}R\n"
         f"RSI: {signal.get('rsi', 'N/A')}\n\n"
+        f"{score_info}\n\n"
         f"Entry validity: {validity} minutes\n"
         f"Status: PAPER ONLY\n\n"
+        f"Quality Score is a technical filter, not a "
+        f"verified probability of profit.\n"
         f"No automatic trading."
     )
 
@@ -161,6 +198,8 @@ def format_event(event):
             f"\nPrice: {format_price(price_map[event_type])}"
         )
 
+    score_info = format_score_info(signal)
+
     return (
         f"📊 MARKETSCOPE | {signal['market']}\n\n"
         f"{title}\n\n"
@@ -172,6 +211,7 @@ def format_event(event):
         f"TP1: {format_price(signal['tp1'])}\n"
         f"TP2: {format_price(signal['tp2'])}\n"
         f"TP3: {format_price(signal['tp3'])}\n\n"
+        f"{score_info}\n\n"
         f"Paper tracking only. No automatic trading."
     )
 
@@ -227,7 +267,7 @@ async def publish_new_signals(application, signals, market):
                 )
                 continue
 
-            register_signal(
+            signal_id = register_signal(
                 signal,
                 market=market,
             )
@@ -237,10 +277,12 @@ async def publish_new_signals(application, signals, market):
             await broadcast(application, message)
 
             logger.info(
-                "New %s signal registered: %s %s",
+                "New %s signal registered: %s %s | ID: %s | Score: %s",
                 market,
                 signal["symbol"],
                 signal["direction"],
+                signal_id,
+                signal.get("quality_score", "N/A"),
             )
 
         except Exception:
@@ -514,6 +556,35 @@ async def forex_scan_job(context):
 
 
 # =========================================================
+# PERFORMANCE FORMATTING
+# =========================================================
+
+def format_score_bands(stats):
+    bands = stats.get("score_bands", {})
+
+    if not bands:
+        return "No score data available yet."
+
+    lines = ["Quality Score performance:"]
+
+    for label in ("0-59", "60-69", "70-79", "80-89", "90-100"):
+        band = bands.get(label, {})
+
+        closed = band.get("closed", 0)
+        wins = band.get("tp3", 0)
+        losses = band.get("stop_loss", 0)
+        win_rate = band.get("win_rate", 0)
+
+        lines.append(
+            f"{label}: {closed} closed | "
+            f"{wins} TP3 | {losses} SL | "
+            f"{win_rate}% win rate"
+        )
+
+    return "\n".join(lines)
+
+
+# =========================================================
 # TELEGRAM COMMANDS
 # =========================================================
 
@@ -536,6 +607,8 @@ async def start_command(
         "/scanforex - Scan Forex now\n"
         "/testforex - Test Forex data connection\n"
         "/performance - Signal tracking statistics\n\n"
+        "Signals include a technical Quality Score.\n"
+        "The score is not a verified probability of profit.\n\n"
         "Signals are PAPER ONLY.\n"
         "No automatic trading."
     )
@@ -713,11 +786,15 @@ async def performance_command(
             + section("CRYPTO", crypto)
             + "\n"
             + section("FOREX", forex)
-            + "\nWin rate counts only closed TP3 and "
+            + "\n"
+            + format_score_bands(total)
+            + "\n\n"
+            "Win rate counts only closed TP3 and "
             "Stop Loss results. Expired signals are excluded.\n"
             "TP1 and TP2 are milestones, not separate wins.\n"
-            "Paper tracking only; results are not proof "
-            "of future profitability."
+            "Score bands are descriptive statistics, not "
+            "proof of future profitability.\n"
+            "Paper tracking only."
         )
 
         await update.message.reply_text(message)
