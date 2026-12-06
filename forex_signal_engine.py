@@ -31,47 +31,74 @@ def prepare_timeframes(df):
 
     # Remove unfinished 1-minute candle
     current_minute = now.floor("min")
-    data = data[data["open_time"] < current_minute]
+
+    data = data[
+        data["open_time"] < current_minute
+    ].copy()
 
     # Build higher timeframes locally
-    data_5m = resample_forex_data(data, "5min")
-    data_15m = resample_forex_data(data, "15min")
+    data_5m = resample_forex_data(
+        data,
+        "5min",
+    )
 
-    # Remove unfinished 5m candles
+    data_15m = resample_forex_data(
+        data,
+        "15min",
+    )
+
+    # Remove unfinished 5-minute candles
     current_5m = now.floor("5min")
+
     data_5m = data_5m[
         data_5m["open_time"] < current_5m
-    ]
+    ].copy()
 
-    # Remove unfinished 15m candles
+    # Remove unfinished 15-minute candles
     current_15m = now.floor("15min")
+
     data_15m = data_15m[
         data_15m["open_time"] < current_15m
-    ]
+    ].copy()
 
     return data, data_5m, data_15m
 
 
 def analyze_dataframe(df):
+    """
+    Calculate indicators using the shared indicators.py module.
+    """
 
     if df is None or len(df) < 200:
         raise ValueError(
             "Insufficient candles for indicator calculation"
         )
 
-    result = calculate_indicators(df.copy())
+    result = calculate_indicators(
+        df.copy()
+    )
 
     return result
 
 
 def analyze_forex_symbol(symbol):
+    """
+    Analyze one Forex pair using 1m, 5m and 15m candles.
+    """
 
     # One Twelve Data request per symbol
     raw_data = get_forex_data(
         symbol=symbol,
         interval="1min",
-        outputsize=5000
+        outputsize=5000,
     )
+
+    if raw_data.empty:
+        logger.warning(
+            "%s: no market data received",
+            symbol,
+        )
+        return None
 
     data_1m, data_5m, data_15m = prepare_timeframes(
         raw_data
@@ -83,8 +110,12 @@ def analyze_forex_symbol(symbol):
         or len(data_15m) < 200
     ):
         logger.info(
-            "%s: insufficient historical data",
-            symbol
+            "%s: insufficient historical candles "
+            "(1m=%s, 5m=%s, 15m=%s)",
+            symbol,
+            len(data_1m),
+            len(data_5m),
+            len(data_15m),
         )
         return None
 
@@ -97,15 +128,23 @@ def analyze_forex_symbol(symbol):
     latest_5m = df_5m.iloc[-1]
     latest_15m = df_15m.iloc[-1]
 
+    # Use the actual column names from indicators.py
     trend_5m = latest_5m["trend"]
     trend_15m = latest_15m["trend"]
 
     price = float(latest_1m["close"])
-    ema20 = float(latest_1m["EMA20"])
-    rsi = float(latest_1m["RSI"])
-    atr = float(latest_1m["ATR"])
+    ema20 = float(latest_1m["ema20"])
+    rsi = float(latest_1m["rsi14"])
+    atr = float(latest_1m["atr14"])
 
-    if pd.isna(atr) or atr <= 0:
+    if (
+        pd.isna(price)
+        or pd.isna(ema20)
+        or pd.isna(rsi)
+        or pd.isna(atr)
+        or price <= 0
+        or atr <= 0
+    ):
         return None
 
     direction = None
@@ -151,6 +190,15 @@ def analyze_forex_symbol(symbol):
         tp2 = entry - (risk * 3)
         tp3 = entry - (risk * 4)
 
+    if min(
+        entry,
+        stop_loss,
+        tp1,
+        tp2,
+        tp3,
+    ) <= 0:
+        return None
+
     return {
         "symbol": symbol,
         "direction": direction,
@@ -172,13 +220,18 @@ def analyze_forex_symbol(symbol):
 
 
 def scan_forex_market():
+    """
+    Scan all configured Forex pairs.
+    """
 
     signals = []
 
     for symbol in FOREX_SYMBOLS:
 
         try:
-            signal = analyze_forex_symbol(symbol)
+            signal = analyze_forex_symbol(
+                symbol
+            )
 
             if signal:
                 signals.append(signal)
@@ -186,7 +239,7 @@ def scan_forex_market():
         except Exception:
             logger.exception(
                 "Forex analysis failed for %s",
-                symbol
+                symbol,
             )
 
     return signals
