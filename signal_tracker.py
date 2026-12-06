@@ -56,10 +56,37 @@ def initialize_tracker():
                 tp1_hit INTEGER NOT NULL DEFAULT 0,
                 tp2_hit INTEGER NOT NULL DEFAULT 0,
                 tp3_hit INTEGER NOT NULL DEFAULT 0,
+                last_candle_time TEXT,
                 exit_time TEXT,
                 exit_price REAL,
                 result TEXT,
                 created_at TEXT NOT NULL
+            )
+        """)
+
+        columns = {
+            row["name"]
+            for row in db.execute(
+                "PRAGMA table_info(tracked_signals)"
+            ).fetchall()
+        }
+
+        if "last_candle_time" not in columns:
+            db.execute("""
+                ALTER TABLE tracked_signals
+                ADD COLUMN last_candle_time TEXT
+            """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS signal_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                event_time TEXT NOT NULL,
+                event_price REAL,
+                UNIQUE(signal_id, event_type),
+                FOREIGN KEY(signal_id)
+                    REFERENCES tracked_signals(id)
             )
         """)
 
@@ -115,10 +142,10 @@ def register_signal(signal, market="CRYPTO"):
     )
 
     with get_connection() as db:
-        existing = db.execute(
-            "SELECT id FROM tracked_signals WHERE signal_key = ?",
-            (signal_key,)
-        ).fetchone()
+        existing = db.execute("""
+            SELECT id FROM tracked_signals
+            WHERE signal_key = ?
+        """, (signal_key,)).fetchone()
 
         if existing:
             return existing["id"]
@@ -168,6 +195,22 @@ def get_open_signals(market=None):
     return [dict(row) for row in rows]
 
 
+def save_event(db, signal_id, event_type, event_time, price=None):
+    cursor = db.execute("""
+        INSERT OR IGNORE INTO signal_events (
+            signal_id, event_type, event_time, event_price
+        )
+        VALUES (?, ?, ?, ?)
+    """, (
+        signal_id,
+        event_type,
+        event_time.isoformat(),
+        price,
+    ))
+
+    return cursor.rowcount == 1
+
+
 def update_signal(signal_id, high, low, candle_time):
     high = float(high)
     low = float(low)
@@ -195,13 +238,18 @@ def update_signal(signal_id, high, low, candle_time):
         signal_time = parse_time(signal["signal_time"])
         expires_at = parse_time(signal["expires_at"])
 
-        # Never evaluate candles from before the signal.
         if candle_time <= signal_time:
             return events
 
+        previous_candle = signal.get("last_candle_time")
+
+        if previous_candle:
+            if candle_time <= parse_time(previous_candle):
+                return events
+
         direction = signal["direction"]
 
-        # Waiting for entry.
+        # Entry has not been reached yet.
         if signal["status"] == "PENDING_ENTRY":
 
             if candle_time >= expires_at:
@@ -209,20 +257,36 @@ def update_signal(signal_id, high, low, candle_time):
                     UPDATE tracked_signals
                     SET status = 'EXPIRED',
                         result = 'ENTRY_NOT_REACHED',
-                        exit_time = ?
+                        exit_time = ?,
+                        last_candle_time = ?
                     WHERE id = ?
-                """, (candle_time.isoformat(), signal_id))
+                """, (
+                    candle_time.isoformat(),
+                    candle_time.isoformat(),
+                    signal_id,
+                ))
 
-                events.append({
-                    "type": "EXPIRED",
-                    "signal": signal,
-                })
+                if save_event(
+                    db, signal_id, "EXPIRED",
+                    candle_time
+                ):
+                    events.append({
+                        "type": "EXPIRED",
+                        "signal": signal,
+                    })
+
                 return events
 
             if direction == "LONG":
                 entry_reached = high >= signal["entry"]
             else:
                 entry_reached = low <= signal["entry"]
+
+            db.execute("""
+                UPDATE tracked_signals
+                SET last_candle_time = ?
+                WHERE id = ?
+            """, (candle_time.isoformat(), signal_id))
 
             if not entry_reached:
                 return events
@@ -234,16 +298,19 @@ def update_signal(signal_id, high, low, candle_time):
                 WHERE id = ?
             """, (candle_time.isoformat(), signal_id))
 
-            events.append({
-                "type": "ENTRY_REACHED",
-                "signal": signal,
-            })
+            if save_event(
+                db, signal_id, "ENTRY_REACHED",
+                candle_time, signal["entry"]
+            ):
+                events.append({
+                    "type": "ENTRY_REACHED",
+                    "signal": signal,
+                })
 
-            # Do not evaluate TP/SL in the same candle:
-            # OHLC data cannot establish the intrabar sequence.
+            # Do not evaluate TP/SL in the entry candle.
             return events
 
-        # Active signal: evaluate stop and targets.
+        # Signal is active.
         if direction == "LONG":
             stop_hit = low <= signal["stop_loss"]
             target_checks = [
@@ -259,7 +326,14 @@ def update_signal(signal_id, high, low, candle_time):
                 low <= signal["tp3"],
             ]
 
-        # Conservative rule when stop and target overlap.
+        db.execute("""
+            UPDATE tracked_signals
+            SET last_candle_time = ?
+            WHERE id = ?
+        """, (candle_time.isoformat(), signal_id))
+
+        # Conservative assumption if SL and target
+        # occur inside the same candle.
         if stop_hit:
             db.execute("""
                 UPDATE tracked_signals
@@ -274,26 +348,42 @@ def update_signal(signal_id, high, low, candle_time):
                 signal_id,
             ))
 
-            events.append({
-                "type": "STOP_LOSS",
-                "signal": signal,
-            })
+            if save_event(
+                db, signal_id, "STOP_LOSS",
+                candle_time, signal["stop_loss"]
+            ):
+                events.append({
+                    "type": "STOP_LOSS",
+                    "signal": signal,
+                })
+
             return events
 
-        for index, target in enumerate(target_checks, start=1):
+        for index, target_hit in enumerate(
+            target_checks, start=1
+        ):
             column = f"tp{index}_hit"
 
-            if target and not signal[column]:
+            if target_hit and not signal[column]:
+                target_price = signal[f"tp{index}"]
+
                 db.execute(f"""
                     UPDATE tracked_signals
                     SET {column} = 1
                     WHERE id = ?
                 """, (signal_id,))
 
-                events.append({
-                    "type": f"TP{index}",
-                    "signal": signal,
-                })
+                if save_event(
+                    db,
+                    signal_id,
+                    f"TP{index}",
+                    candle_time,
+                    target_price,
+                ):
+                    events.append({
+                        "type": f"TP{index}",
+                        "signal": signal,
+                    })
 
                 signal[column] = 1
 
@@ -316,45 +406,30 @@ def update_signal(signal_id, high, low, candle_time):
 
 def get_performance(market=None):
     with get_connection() as db:
-        query = """
-            SELECT * FROM tracked_signals
-            WHERE status = 'CLOSED'
-        """
-        params = ()
-
         if market:
-            query += " AND market = ?"
+            market_filter = "AND market = ?"
             params = (market.upper(),)
+        else:
+            market_filter = ""
+            params = ()
 
-        closed = db.execute(query, params).fetchall()
+        closed = db.execute(f"""
+            SELECT * FROM tracked_signals
+            WHERE status = 'CLOSED' {market_filter}
+        """, params).fetchall()
 
-        open_count = db.execute("""
+        expired = db.execute(f"""
+            SELECT COUNT(*) AS total
+            FROM tracked_signals
+            WHERE status = 'EXPIRED' {market_filter}
+        """, params).fetchone()["total"]
+
+        opened = db.execute(f"""
             SELECT COUNT(*) AS total
             FROM tracked_signals
             WHERE status IN ('PENDING_ENTRY', 'ACTIVE')
-        """).fetchone()["total"]
-
-        expired = db.execute("""
-            SELECT COUNT(*) AS total
-            FROM tracked_signals
-            WHERE status = 'EXPIRED'
-        """).fetchone()["total"]
-
-    if market:
-        with get_connection() as db:
-            open_count = db.execute("""
-                SELECT COUNT(*) AS total
-                FROM tracked_signals
-                WHERE status IN ('PENDING_ENTRY', 'ACTIVE')
-                AND market = ?
-            """, (market.upper(),)).fetchone()["total"]
-
-            expired = db.execute("""
-                SELECT COUNT(*) AS total
-                FROM tracked_signals
-                WHERE status = 'EXPIRED'
-                AND market = ?
-            """, (market.upper(),)).fetchone()["total"]
+            {market_filter}
+        """, params).fetchone()["total"]
 
     rows = [dict(row) for row in closed]
 
@@ -366,7 +441,7 @@ def get_performance(market=None):
         "tp3": wins,
         "stop_loss": losses,
         "expired": expired,
-        "open": open_count,
+        "open": opened,
         "win_rate": round(
             wins / len(rows) * 100, 2
         ) if rows else 0,
