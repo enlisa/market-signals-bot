@@ -1,10 +1,14 @@
 
 import os
 import asyncio
+import json
 import logging
 import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests
 
 from telegram import Update
 from telegram.ext import (
@@ -22,6 +26,7 @@ from forex_data import get_forex_data
 from signal_tracker import (
     DB_PATH,
     parse_time,
+    make_signal_key,
     register_signal,
     get_open_signals,
     update_signal,
@@ -52,6 +57,21 @@ FOREX_SYMBOLS = [
     "EUR/CHF",
 ]
 
+LOCAL_TIMEZONE = ZoneInfo("Europe/Zurich")
+
+FOREX_SESSION_START = 7
+FOREX_SESSION_END = 20
+
+BINANCE_BOOK_TICKER_URL = (
+    "https://api.binance.com/api/v3/ticker/bookTicker"
+)
+
+TWELVE_DATA_QUOTE_URL = (
+    "https://api.twelvedata.com/quote"
+)
+
+REQUEST_TIMEOUT = 10
+
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
@@ -61,13 +81,13 @@ logger = logging.getLogger("MarketScope")
 
 
 # =========================================================
-# DATABASE: PERSISTENT TELEGRAM SUBSCRIBERS
+# DATABASE: TELEGRAM SUBSCRIBERS
 # =========================================================
 
 def initialize_subscribers():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(DB_PATH, timeout=30) as db:
+    with sqlite3.connect(str(DB_PATH), timeout=30) as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS subscribers (
                 chat_id INTEGER PRIMARY KEY,
@@ -77,7 +97,7 @@ def initialize_subscribers():
 
 
 def save_subscriber(chat_id):
-    with sqlite3.connect(DB_PATH, timeout=30) as db:
+    with sqlite3.connect(str(DB_PATH), timeout=30) as db:
         db.execute("""
             INSERT OR IGNORE INTO subscribers (
                 chat_id, created_at
@@ -87,12 +107,181 @@ def save_subscriber(chat_id):
 
 
 def get_subscribers():
-    with sqlite3.connect(DB_PATH, timeout=30) as db:
+    with sqlite3.connect(str(DB_PATH), timeout=30) as db:
         rows = db.execute("""
             SELECT chat_id FROM subscribers
         """).fetchall()
 
     return [row[0] for row in rows]
+
+
+# =========================================================
+# SESSION CONTROL
+# =========================================================
+
+def forex_session_open():
+    now = datetime.now(LOCAL_TIMEZONE)
+
+    # Monday-Friday, 07:00-19:59 Zurich time.
+    return (
+        now.weekday() < 5
+        and FOREX_SESSION_START <= now.hour < FOREX_SESSION_END
+    )
+
+
+# =========================================================
+# EXECUTABLE MARKET QUOTES
+# =========================================================
+
+def get_crypto_execution_quote(symbol):
+    """
+    Fetch best bid and ask from Binance.
+
+    LONG enters at ask.
+    SHORT enters at bid.
+    """
+
+    response = requests.get(
+        BINANCE_BOOK_TICKER_URL,
+        params={"symbol": symbol},
+        timeout=REQUEST_TIMEOUT,
+    )
+
+    response.raise_for_status()
+    data = response.json()
+
+    bid = float(data["bidPrice"])
+    ask = float(data["askPrice"])
+
+    if bid <= 0 or ask <= 0 or ask < bid:
+        raise ValueError("Invalid Binance bid/ask quote")
+
+    return {
+        "bid": bid,
+        "ask": ask,
+        "spread": ask - bid,
+        "time": datetime.now().astimezone(),
+    }
+
+
+def get_forex_execution_quote(symbol):
+    """
+    Request a current Twelve Data quote.
+
+    Only accept the response if it explicitly contains bid and ask.
+    A last/close price is not treated as an executable bid/ask quote.
+    """
+
+    if not TWELVE_DATA_API_KEY:
+        raise RuntimeError("Twelve Data API key is missing")
+
+    response = requests.get(
+        TWELVE_DATA_QUOTE_URL,
+        params={"symbol": symbol},
+        headers={
+            "Authorization": f"apikey {TWELVE_DATA_API_KEY}"
+        },
+        timeout=REQUEST_TIMEOUT,
+    )
+
+    response.raise_for_status()
+    data = response.json()
+
+    if data.get("status") == "error" or data.get("code"):
+        raise ValueError(
+            "Twelve Data quote error: "
+            + str(data.get("message", "Unknown error"))
+        )
+
+    if "bid" not in data or "ask" not in data:
+        raise ValueError(
+            "Twelve Data did not provide bid/ask for "
+            + symbol
+        )
+
+    bid = float(data["bid"])
+    ask = float(data["ask"])
+
+    if bid <= 0 or ask <= 0 or ask < bid:
+        raise ValueError("Invalid Forex bid/ask quote")
+
+    return {
+        "bid": bid,
+        "ask": ask,
+        "spread": ask - bid,
+        "time": datetime.now().astimezone(),
+    }
+
+
+def get_execution_quote(symbol, market):
+    if market == "CRYPTO":
+        return get_crypto_execution_quote(symbol)
+
+    if market == "FOREX":
+        return get_forex_execution_quote(symbol)
+
+    raise ValueError(f"Unsupported market: {market}")
+
+
+def prepare_market_entry(signal, market):
+    """
+    Get the executable side of the market and calculate
+    the price levels from that entry.
+
+    LONG uses ask.
+    SHORT uses bid.
+    """
+
+    quote = get_execution_quote(
+        signal["symbol"],
+        market,
+    )
+
+    direction = str(signal["direction"]).upper()
+
+    if direction == "LONG":
+        execution_price = quote["ask"]
+    elif direction == "SHORT":
+        execution_price = quote["bid"]
+    else:
+        raise ValueError("Invalid signal direction")
+
+    reference_entry = float(signal["entry"])
+    reference_stop = float(signal["stop_loss"])
+
+    risk_distance = abs(reference_entry - reference_stop)
+
+    if risk_distance <= 0:
+        raise ValueError("Invalid original risk distance")
+
+    if direction == "LONG":
+        stop_loss = execution_price - risk_distance
+        tp1 = execution_price + 2 * risk_distance
+        tp2 = execution_price + 3 * risk_distance
+        tp3 = execution_price + 4 * risk_distance
+    else:
+        stop_loss = execution_price + risk_distance
+        tp1 = execution_price - 2 * risk_distance
+        tp2 = execution_price - 3 * risk_distance
+        tp3 = execution_price - 4 * risk_distance
+
+    prepared = dict(signal)
+
+    prepared["entry"] = execution_price
+    prepared["stop_loss"] = stop_loss
+    prepared["tp1"] = tp1
+    prepared["tp2"] = tp2
+    prepared["tp3"] = tp3
+
+    prepared["entry_mode"] = "MARKET"
+    prepared["entry_bid"] = quote["bid"]
+    prepared["entry_ask"] = quote["ask"]
+    prepared["spread"] = quote["spread"]
+
+    prepared["risk_reward"] = 4.0
+    prepared["entry_time"] = quote["time"].isoformat()
+
+    return prepared, quote, execution_price
 
 
 # =========================================================
@@ -124,46 +313,53 @@ def format_score_info(signal):
     if not breakdown:
         return score_text
 
+    # SQLite stores score_breakdown as JSON text.
+    if isinstance(breakdown, str):
+        try:
+            breakdown = json.loads(breakdown)
+        except (ValueError, TypeError):
+            return score_text + "\nScore breakdown: unavailable"
+
     lines = [score_text, "Score breakdown:"]
 
     if isinstance(breakdown, dict):
         for name, value in breakdown.items():
-            if isinstance(value, (int, float)):
-                lines.append(f"• {name}: {value}")
-            else:
-                lines.append(f"• {name}: {value}")
+            lines.append(f"• {name}: {value}")
 
     elif isinstance(breakdown, list):
         for item in breakdown:
             lines.append(f"• {item}")
 
-    else:
-        lines.append(str(breakdown))
-
     return "\n".join(lines)
 
 
 def format_signal(signal, market):
-    validity = 15
-
     score_info = format_score_info(signal)
 
+    spread = signal.get("spread")
+    spread_text = ""
+
+    if spread is not None:
+        spread_text = (
+            f"Spread at entry: {format_price(spread)}\n"
+        )
+
     return (
-        f"📊 MARKETSCOPE | {market}\n\n"
+        f"MARKETSCOPE | {market}\n\n"
         f"Symbol: {signal['symbol']}\n"
-        f"Direction: {signal['direction']}\n\n"
+        f"Direction: {signal['direction']}\n"
+        f"Entry type: MARKET PAPER ENTRY\n\n"
         f"Entry: {format_price(signal['entry'])}\n"
         f"Stop Loss: {format_price(signal['stop_loss'])}\n\n"
         f"TP1: {format_price(signal['tp1'])}\n"
         f"TP2: {format_price(signal['tp2'])}\n"
         f"TP3: {format_price(signal['tp3'])}\n\n"
-        f"Risk/Reward: {signal.get('risk_reward', 2.0)}R\n"
+        f"{spread_text}"
+        f"Risk/Reward to TP3: 1:4\n"
         f"RSI: {signal.get('rsi', 'N/A')}\n\n"
         f"{score_info}\n\n"
-        f"Entry validity: {validity} minutes\n"
-        f"Status: PAPER ONLY\n\n"
-        f"Quality Score is a technical filter, not a "
-        f"verified probability of profit.\n"
+        f"Status: PAPER ONLY\n"
+        f"Market quote is indicative; execution is simulated.\n"
         f"No automatic trading."
     )
 
@@ -173,12 +369,12 @@ def format_event(event):
     event_type = event["type"]
 
     messages = {
-        "ENTRY_REACHED": "🟡 ENTRY REACHED",
-        "TP1": "🔵 TAKE PROFIT 1 REACHED",
-        "TP2": "🔵 TAKE PROFIT 2 REACHED",
-        "TP3": "🟢 WIN — TAKE PROFIT 3 REACHED",
-        "STOP_LOSS": "🔴 LOSS — STOP LOSS REACHED",
-        "EXPIRED": "🟠 EXPIRED — ENTRY NOT REACHED",
+        "ENTRY_REACHED": "ENTRY REACHED",
+        "TP1": "TAKE PROFIT 1 REACHED",
+        "TP2": "TAKE PROFIT 2 REACHED",
+        "TP3": "WIN — TAKE PROFIT 3 REACHED",
+        "STOP_LOSS": "LOSS — STOP LOSS REACHED",
+        "EXPIRED": "EXPIRED — ENTRY NOT REACHED",
     }
 
     title = messages.get(event_type, event_type)
@@ -201,7 +397,7 @@ def format_event(event):
     score_info = format_score_info(signal)
 
     return (
-        f"📊 MARKETSCOPE | {signal['market']}\n\n"
+        f"MARKETSCOPE | {signal['market']}\n\n"
         f"{title}\n\n"
         f"Symbol: {signal['symbol']}\n"
         f"Direction: {signal['direction']}"
@@ -238,6 +434,23 @@ async def broadcast(application, message):
 
 
 # =========================================================
+# DUPLICATE PROTECTION
+# =========================================================
+
+def signal_already_registered(signal, market):
+    key = make_signal_key(signal, market)
+
+    with sqlite3.connect(str(DB_PATH), timeout=30) as db:
+        row = db.execute("""
+            SELECT id
+            FROM tracked_signals
+            WHERE signal_key = ?
+        """, (key,)).fetchone()
+
+    return row is not None
+
+
+# =========================================================
 # SIGNAL REGISTRATION
 # =========================================================
 
@@ -250,38 +463,72 @@ async def publish_new_signals(application, signals, market):
     for signal in signals:
 
         try:
+            symbol = str(signal["symbol"]).upper()
+
+            # Prevent duplicate registration, including closed signals.
+            if signal_already_registered(signal, market):
+                logger.info(
+                    "Duplicate %s signal ignored: %s",
+                    market,
+                    symbol,
+                )
+                continue
+
             open_signals = get_open_signals(market)
 
-            # Avoid multiple simultaneous signals
-            # for the same symbol.
+            # One open signal per symbol.
             already_open = any(
-                item["symbol"] == signal["symbol"]
+                item["symbol"].upper() == symbol
                 for item in open_signals
             )
 
             if already_open:
                 logger.info(
                     "%s already has an open %s signal.",
-                    signal["symbol"],
+                    symbol,
                     market,
+                )
+                continue
+
+            # Obtain a fresh executable-side quote.
+            try:
+                prepared, quote, execution_price = (
+                    prepare_market_entry(signal, market)
+                )
+
+            except Exception as quote_error:
+                logger.warning(
+                    "Market entry skipped for %s %s: %s",
+                    market,
+                    symbol,
+                    quote_error,
                 )
                 continue
 
             signal_id = register_signal(
                 signal,
                 market=market,
+                execution_price=execution_price,
+                bid=quote["bid"],
+                ask=quote["ask"],
+                spread=quote["spread"],
+                entry_time=quote["time"],
             )
 
-            message = format_signal(signal, market)
+            # Format the message with the actual paper entry
+            # and the recalculated SL/TP levels.
+            message = format_signal(prepared, market)
 
             await broadcast(application, message)
 
             logger.info(
-                "New %s signal registered: %s %s | ID: %s | Score: %s",
+                "New %s market paper entry: %s %s | "
+                "ID: %s | Entry: %s | Score: %s",
                 market,
-                signal["symbol"],
+                symbol,
                 signal["direction"],
                 signal_id,
+                execution_price,
                 signal.get("quality_score", "N/A"),
             )
 
@@ -319,8 +566,14 @@ def process_signal_candles(signal, df):
         data["open_time"] < current_minute
     ]
 
+    # For Market Entry, do not process candles before actual entry.
+    reference_time = (
+        signal.get("entry_time")
+        or signal["signal_time"]
+    )
+
     signal_time = pd.Timestamp(
-        parse_time(signal["signal_time"])
+        parse_time(reference_time)
     )
 
     if signal.get("last_candle_time"):
@@ -348,7 +601,6 @@ def process_signal_candles(signal, df):
 
         events.extend(candle_events)
 
-        # Stop processing after final status.
         if any(
             event["type"] in (
                 "STOP_LOSS",
@@ -484,7 +736,7 @@ def monitor_forex_sync():
 
         except Exception:
             logger.exception(
-                "Could not update forex signal %s",
+                "Could not update Forex signal %s",
                 signal["id"],
             )
 
@@ -540,6 +792,13 @@ async def forex_scan_job(context):
         )
         return
 
+    if not forex_session_open():
+        logger.info(
+            "Forex scan skipped: outside 07:00-20:00 "
+            "Europe/Zurich, Monday-Friday."
+        )
+        return
+
     try:
         signals = await asyncio.to_thread(
             scan_forex_market
@@ -560,6 +819,7 @@ async def forex_scan_job(context):
 # =========================================================
 
 def format_score_bands(stats):
+
     bands = stats.get("score_bands", {})
 
     if not bands:
@@ -567,12 +827,23 @@ def format_score_bands(stats):
 
     lines = ["Quality Score performance:"]
 
-    for label in ("0-59", "60-69", "70-79", "80-89", "90-100"):
+    for label in (
+        "0-59",
+        "60-69",
+        "70-79",
+        "80-89",
+        "90-100",
+    ):
         band = bands.get(label, {})
 
         closed = band.get("closed", 0)
         wins = band.get("tp3", 0)
-        losses = band.get("stop_loss", 0)
+
+        losses = band.get(
+            "stop_loss",
+            band.get("sl", 0),
+        )
+
         win_rate = band.get("win_rate", 0)
 
         lines.append(
@@ -599,7 +870,7 @@ async def start_command(
 
     await update.message.reply_text(
         "Welcome to MarketScope.\n\n"
-        "Real-time Crypto and Forex market analysis.\n"
+        "Crypto and Forex market analysis.\n"
         "Technical signals with defined risk levels.\n\n"
         "Commands:\n"
         "/status - Bot status\n"
@@ -607,10 +878,9 @@ async def start_command(
         "/scanforex - Scan Forex now\n"
         "/testforex - Test Forex data connection\n"
         "/performance - Signal tracking statistics\n\n"
-        "Signals include a technical Quality Score.\n"
-        "The score is not a verified probability of profit.\n\n"
-        "Signals are PAPER ONLY.\n"
-        "No automatic trading."
+        "Signals use paper market-entry tracking.\n"
+        "Quality Score is not a verified probability of profit.\n\n"
+        "PAPER ONLY. No automatic trading."
     )
 
 
@@ -620,7 +890,7 @@ async def status_command(
 ):
 
     forex_status = (
-        "Connected"
+        "Configured"
         if TWELVE_DATA_API_KEY
         else "API key missing"
     )
@@ -631,11 +901,13 @@ async def status_command(
         "Crypto scan: Every 5 minutes\n"
         "Crypto monitoring: Every 1 minute\n\n"
         f"Forex API: {forex_status}\n"
-        "Forex scan: Every 15 minutes\n"
+        "Forex scan: Every 15 minutes, "
+        "Monday-Friday, 07:00-20:00 Zurich time\n"
         "Forex monitoring: Every 30 minutes\n\n"
         "Crypto pairs: BTC, ETH, SOL\n"
         "Forex pairs: EUR/USD, GBP/USD, EUR/GBP, "
         "USD/CHF, EUR/CHF\n\n"
+        "Entry: Market-side paper quote\n"
         "Gold: Not enabled\n"
         "Automatic trading: Disabled\n"
         "Mode: PAPER ONLY"
@@ -687,6 +959,13 @@ async def scan_forex_command(
         )
         return
 
+    if not forex_session_open():
+        await update.message.reply_text(
+            "Forex scanning is available Monday-Friday, "
+            "07:00-20:00 Europe/Zurich time."
+        )
+        return
+
     await update.message.reply_text(
         "Scanning Forex markets..."
     )
@@ -709,7 +988,7 @@ async def scan_forex_command(
         )
 
     except Exception:
-        logger.exception("Manual forex scan failed")
+        logger.exception("Manual Forex scan failed")
 
         await update.message.reply_text(
             "Forex scan failed. Check Railway logs."
@@ -743,11 +1022,34 @@ async def test_forex_command(
 
         latest = df.iloc[-1]
 
+        quote_status = "Not tested"
+
+        try:
+            quote = await asyncio.to_thread(
+                get_forex_execution_quote,
+                "EUR/USD",
+            )
+
+            quote_status = (
+                f"Bid: {format_price(quote['bid'])}\n"
+                f"Ask: {format_price(quote['ask'])}\n"
+                f"Spread: {format_price(quote['spread'])}"
+            )
+
+        except Exception as quote_error:
+            quote_status = (
+                "Bid/ask unavailable: "
+                + str(quote_error)
+            )
+
         await update.message.reply_text(
-            "Forex API connection successful.\n\n"
+            "Forex API connection test\n\n"
+            "Time-series data: Successful\n"
             "Pair: EUR/USD\n"
-            f"Latest close: {format_price(latest['close'])}\n"
-            f"Candles received: {len(df)}"
+            f"Latest candle close: "
+            f"{format_price(latest['close'])}\n"
+            f"Candles received: {len(df)}\n\n"
+            f"Execution quote test:\n{quote_status}"
         )
 
     except Exception:
@@ -772,15 +1074,15 @@ async def performance_command(
             return (
                 f"{name}\n"
                 f"Closed: {stats['closed']}\n"
-                f"🟢 TP3 wins: {stats['tp3']}\n"
-                f"🔴 Stop Loss: {stats['stop_loss']}\n"
-                f"🟠 Expired: {stats['expired']}\n"
-                f"🔵 Open: {stats['open']}\n"
+                f"TP3 wins: {stats['tp3']}\n"
+                f"Stop Loss: {stats['stop_loss']}\n"
+                f"Expired: {stats['expired']}\n"
+                f"Open: {stats['open']}\n"
                 f"Win rate: {stats['win_rate']}%\n"
             )
 
         message = (
-            "📊 MARKETSCOPE PERFORMANCE\n\n"
+            "MARKETSCOPE PERFORMANCE\n\n"
             + section("ALL MARKETS", total)
             + "\n"
             + section("CRYPTO", crypto)
@@ -789,8 +1091,8 @@ async def performance_command(
             + "\n"
             + format_score_bands(total)
             + "\n\n"
-            "Win rate counts only closed TP3 and "
-            "Stop Loss results. Expired signals are excluded.\n"
+            "Win rate counts closed TP3 and Stop Loss results.\n"
+            "Expired signals are excluded.\n"
             "TP1 and TP2 are milestones, not separate wins.\n"
             "Score bands are descriptive statistics, not "
             "proof of future profitability.\n"
@@ -874,41 +1176,52 @@ def main():
 
     application.add_error_handler(error_handler)
 
-    # Automatic Crypto scanning
+    # Crypto scanner
     application.job_queue.run_repeating(
         crypto_scan_job,
         interval=CRYPTO_SCAN_INTERVAL,
         first=10,
         name="crypto_scan",
-        job_kwargs={"max_instances": 1, "coalesce": True},
+        job_kwargs={
+            "max_instances": 1,
+            "coalesce": True,
+        },
     )
 
-    # Automatic Forex scanning
+    # Forex scanner
     application.job_queue.run_repeating(
         forex_scan_job,
         interval=FOREX_SCAN_INTERVAL,
         first=20,
         name="forex_scan",
-        job_kwargs={"max_instances": 1, "coalesce": True},
+        job_kwargs={
+            "max_instances": 1,
+            "coalesce": True,
+        },
     )
 
-    # Crypto candle monitoring
+    # Crypto monitor
     application.job_queue.run_repeating(
         crypto_monitor_job,
         interval=CRYPTO_MONITOR_INTERVAL,
         first=30,
         name="crypto_monitor",
-        job_kwargs={"max_instances": 1, "coalesce": True},
+        job_kwargs={
+            "max_instances": 1,
+            "coalesce": True,
+        },
     )
 
-    # Forex monitoring is deliberately offset from
-    # the 15-minute Forex scanner to reduce API bursts.
+    # Forex monitor
     application.job_queue.run_repeating(
         forex_monitor_job,
         interval=FOREX_MONITOR_INTERVAL,
         first=450,
         name="forex_monitor",
-        job_kwargs={"max_instances": 1, "coalesce": True},
+        job_kwargs={
+            "max_instances": 1,
+            "coalesce": True,
+        },
     )
 
     logger.info("MarketScope starting...")
