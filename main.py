@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -45,7 +45,7 @@ CRYPTO_SCAN_INTERVAL = 300
 FOREX_SCAN_INTERVAL = 900
 
 CRYPTO_MONITOR_INTERVAL = 60
-FOREX_MONITOR_INTERVAL = 1800
+FOREX_MONITOR_INTERVAL = 900
 
 CRYPTO_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
@@ -64,10 +64,6 @@ FOREX_SESSION_END = 20
 
 BINANCE_BOOK_TICKER_URL = (
     "https://api.binance.com/api/v3/ticker/bookTicker"
-)
-
-TWELVE_DATA_QUOTE_URL = (
-    "https://api.twelvedata.com/quote"
 )
 
 REQUEST_TIMEOUT = 10
@@ -122,7 +118,6 @@ def get_subscribers():
 def forex_session_open():
     now = datetime.now(LOCAL_TIMEZONE)
 
-    # Monday-Friday, 07:00-19:59 Zurich time.
     return (
         now.weekday() < 5
         and FOREX_SESSION_START <= now.hour < FOREX_SESSION_END
@@ -130,15 +125,14 @@ def forex_session_open():
 
 
 # =========================================================
-# EXECUTABLE MARKET QUOTES
+# CRYPTO PAPER MARKET QUOTE
 # =========================================================
 
 def get_crypto_execution_quote(symbol):
     """
-    Fetch best bid and ask from Binance.
-
-    LONG enters at ask.
-    SHORT enters at bid.
+    Crypto paper entry:
+    LONG uses ask.
+    SHORT uses bid.
     """
 
     response = requests.get(
@@ -160,82 +154,12 @@ def get_crypto_execution_quote(symbol):
         "bid": bid,
         "ask": ask,
         "spread": ask - bid,
-        "time": datetime.now().astimezone(),
+        "time": datetime.now(timezone.utc),
     }
 
 
-def get_forex_execution_quote(symbol):
-    """
-    Request a current Twelve Data quote.
-
-    Only accept the response if it explicitly contains bid and ask.
-    A last/close price is not treated as an executable bid/ask quote.
-    """
-
-    if not TWELVE_DATA_API_KEY:
-        raise RuntimeError("Twelve Data API key is missing")
-
-    response = requests.get(
-        TWELVE_DATA_QUOTE_URL,
-        params={"symbol": symbol},
-        headers={
-            "Authorization": f"apikey {TWELVE_DATA_API_KEY}"
-        },
-        timeout=REQUEST_TIMEOUT,
-    )
-
-    response.raise_for_status()
-    data = response.json()
-
-    if data.get("status") == "error" or data.get("code"):
-        raise ValueError(
-            "Twelve Data quote error: "
-            + str(data.get("message", "Unknown error"))
-        )
-
-    if "bid" not in data or "ask" not in data:
-        raise ValueError(
-            "Twelve Data did not provide bid/ask for "
-            + symbol
-        )
-
-    bid = float(data["bid"])
-    ask = float(data["ask"])
-
-    if bid <= 0 or ask <= 0 or ask < bid:
-        raise ValueError("Invalid Forex bid/ask quote")
-
-    return {
-        "bid": bid,
-        "ask": ask,
-        "spread": ask - bid,
-        "time": datetime.now().astimezone(),
-    }
-
-
-def get_execution_quote(symbol, market):
-    if market == "CRYPTO":
-        return get_crypto_execution_quote(symbol)
-
-    if market == "FOREX":
-        return get_forex_execution_quote(symbol)
-
-    raise ValueError(f"Unsupported market: {market}")
-
-
-def prepare_market_entry(signal, market):
-    """
-    Get the executable side of the market and calculate
-    the price levels from that entry.
-
-    LONG uses ask.
-    SHORT uses bid.
-    """
-
-    quote = get_execution_quote(
-        signal["symbol"],
-        market,
-    )
+def prepare_crypto_market_entry(signal):
+    quote = get_crypto_execution_quote(signal["symbol"])
 
     direction = str(signal["direction"]).upper()
 
@@ -277,11 +201,76 @@ def prepare_market_entry(signal, market):
     prepared["entry_bid"] = quote["bid"]
     prepared["entry_ask"] = quote["ask"]
     prepared["spread"] = quote["spread"]
-
     prepared["risk_reward"] = 4.0
     prepared["entry_time"] = quote["time"].isoformat()
 
     return prepared, quote, execution_price
+
+
+# =========================================================
+# FOREX PAPER REFERENCE ENTRY
+# =========================================================
+
+def prepare_forex_reference_entry(signal):
+    """
+    Forex paper entry:
+    Uses the signal's last closed 1m candle close as reference.
+
+    No bid/ask quote is requested.
+    Spread and slippage are not included.
+    """
+
+    direction = str(signal["direction"]).upper()
+
+    if direction not in ("LONG", "SHORT"):
+        raise ValueError("Invalid Forex direction")
+
+    reference_entry = float(signal["entry"])
+    reference_stop = float(signal["stop_loss"])
+
+    risk_distance = abs(reference_entry - reference_stop)
+
+    if reference_entry <= 0 or risk_distance <= 0:
+        raise ValueError("Invalid Forex reference price or risk")
+
+    if direction == "LONG":
+        stop_loss = reference_entry - risk_distance
+        tp1 = reference_entry + 2 * risk_distance
+        tp2 = reference_entry + 3 * risk_distance
+        tp3 = reference_entry + 4 * risk_distance
+    else:
+        stop_loss = reference_entry + risk_distance
+        tp1 = reference_entry - 2 * risk_distance
+        tp2 = reference_entry - 3 * risk_distance
+        tp3 = reference_entry - 4 * risk_distance
+
+    prepared = dict(signal)
+
+    prepared["entry"] = reference_entry
+    prepared["stop_loss"] = stop_loss
+    prepared["tp1"] = tp1
+    prepared["tp2"] = tp2
+    prepared["tp3"] = tp3
+
+    prepared["entry_mode"] = "PAPER_REFERENCE"
+    prepared["entry_bid"] = None
+    prepared["entry_ask"] = None
+    prepared["spread"] = None
+    prepared["risk_reward"] = 4.0
+
+    # Use the signal creation timestamp as a conservative
+    # monitoring boundary. Candles opened before this time
+    # will not be used to evaluate the signal.
+    entry_time = parse_time(
+        signal.get("time") or signal.get("signal_time")
+    )
+
+    prepared["entry_time"] = entry_time.isoformat()
+
+    # signal_tracker uses this as the first candle boundary.
+    prepared["entry_candle_open_time"] = entry_time.isoformat()
+
+    return prepared, reference_entry, entry_time
 
 
 # =========================================================
@@ -313,7 +302,6 @@ def format_score_info(signal):
     if not breakdown:
         return score_text
 
-    # SQLite stores score_breakdown as JSON text.
     if isinstance(breakdown, str):
         try:
             breakdown = json.loads(breakdown)
@@ -336,19 +324,36 @@ def format_score_info(signal):
 def format_signal(signal, market):
     score_info = format_score_info(signal)
 
-    spread = signal.get("spread")
-    spread_text = ""
+    if market == "CRYPTO":
+        entry_type = "CRYPTO PAPER MARKET ENTRY"
+        entry_note = (
+            "Entry uses Binance bid/ask as a simulated reference.\n"
+            "No automatic trading."
+        )
+        spread = signal.get("spread")
 
-    if spread is not None:
         spread_text = (
             f"Spread at entry: {format_price(spread)}\n"
+            if spread is not None
+            else ""
+        )
+
+    else:
+        entry_type = "FOREX PAPER REFERENCE ENTRY"
+        entry_note = (
+            "Entry uses the last closed 1m candle close.\n"
+            "Spread and slippage are not included.\n"
+            "No automatic trading."
+        )
+        spread_text = (
+            "Spread: Not included in paper reference\n"
         )
 
     return (
         f"MARKETSCOPE | {market}\n\n"
         f"Symbol: {signal['symbol']}\n"
         f"Direction: {signal['direction']}\n"
-        f"Entry type: MARKET PAPER ENTRY\n\n"
+        f"Entry type: {entry_type}\n\n"
         f"Entry: {format_price(signal['entry'])}\n"
         f"Stop Loss: {format_price(signal['stop_loss'])}\n\n"
         f"TP1: {format_price(signal['tp1'])}\n"
@@ -359,8 +364,7 @@ def format_signal(signal, market):
         f"RSI: {signal.get('rsi', 'N/A')}\n\n"
         f"{score_info}\n\n"
         f"Status: PAPER ONLY\n"
-        f"Market quote is indicative; execution is simulated.\n"
-        f"No automatic trading."
+        f"{entry_note}"
     )
 
 
@@ -396,6 +400,18 @@ def format_event(event):
 
     score_info = format_score_info(signal)
 
+    entry_mode = signal.get("entry_mode", "LEGACY")
+
+    if entry_mode == "PAPER_REFERENCE":
+        mode_note = (
+            "\nForex reference-price simulation. "
+            "Spread/slippage excluded."
+        )
+    elif entry_mode == "MARKET":
+        mode_note = "\nCrypto simulated bid/ask entry."
+    else:
+        mode_note = "\nLegacy paper signal."
+
     return (
         f"MARKETSCOPE | {signal['market']}\n\n"
         f"{title}\n\n"
@@ -409,6 +425,7 @@ def format_event(event):
         f"TP3: {format_price(signal['tp3'])}\n\n"
         f"{score_info}\n\n"
         f"Paper tracking only. No automatic trading."
+        f"{mode_note}"
     )
 
 
@@ -461,11 +478,9 @@ async def publish_new_signals(application, signals, market):
         return
 
     for signal in signals:
-
         try:
             symbol = str(signal["symbol"]).upper()
 
-            # Prevent duplicate registration, including closed signals.
             if signal_already_registered(signal, market):
                 logger.info(
                     "Duplicate %s signal ignored: %s",
@@ -476,7 +491,6 @@ async def publish_new_signals(application, signals, market):
 
             open_signals = get_open_signals(market)
 
-            # One open signal per symbol.
             already_open = any(
                 item["symbol"].upper() == symbol
                 for item in open_signals
@@ -490,45 +504,56 @@ async def publish_new_signals(application, signals, market):
                 )
                 continue
 
-            # Obtain a fresh executable-side quote.
-            try:
+            if market == "CRYPTO":
                 prepared, quote, execution_price = (
-                    prepare_market_entry(signal, market)
+                    prepare_crypto_market_entry(signal)
                 )
 
-            except Exception as quote_error:
-                logger.warning(
-                    "Market entry skipped for %s %s: %s",
-                    market,
-                    symbol,
-                    quote_error,
+                signal_id = register_signal(
+                    signal,
+                    market="CRYPTO",
+                    execution_price=execution_price,
+                    bid=quote["bid"],
+                    ask=quote["ask"],
+                    spread=quote["spread"],
+                    entry_time=quote["time"],
+                    entry_mode="MARKET",
                 )
-                continue
 
-            signal_id = register_signal(
-                signal,
-                market=market,
-                execution_price=execution_price,
-                bid=quote["bid"],
-                ask=quote["ask"],
-                spread=quote["spread"],
-                entry_time=quote["time"],
-            )
+                log_entry_price = execution_price
 
-            # Format the message with the actual paper entry
-            # and the recalculated SL/TP levels.
+            elif market == "FOREX":
+                prepared, reference_price, entry_time = (
+                    prepare_forex_reference_entry(signal)
+                )
+
+                signal_id = register_signal(
+                    prepared,
+                    market="FOREX",
+                    execution_price=reference_price,
+                    entry_time=entry_time,
+                    entry_mode="PAPER_REFERENCE",
+                )
+
+                log_entry_price = reference_price
+
+            else:
+                raise ValueError(
+                    f"Unsupported market: {market}"
+                )
+
             message = format_signal(prepared, market)
 
             await broadcast(application, message)
 
             logger.info(
-                "New %s market paper entry: %s %s | "
-                "ID: %s | Entry: %s | Score: %s",
+                "New %s paper entry: %s %s | ID: %s | "
+                "Entry: %s | Score: %s",
                 market,
                 symbol,
                 signal["direction"],
                 signal_id,
-                execution_price,
+                log_entry_price,
                 signal.get("quality_score", "N/A"),
             )
 
@@ -557,22 +582,24 @@ def process_signal_candles(signal, df):
         utc=True,
     )
 
-    # Only fully closed 1-minute candles.
     current_minute = pd.Timestamp.now(
         tz="UTC"
     ).floor("min")
 
+    # Only fully closed 1-minute candles.
     data = data[
         data["open_time"] < current_minute
     ]
 
-    # For Market Entry, do not process candles before actual entry.
     reference_time = (
         signal.get("entry_time")
-        or signal["signal_time"]
+        or signal.get("signal_time")
     )
 
-    signal_time = pd.Timestamp(
+    if not reference_time:
+        return events
+
+    entry_time = pd.Timestamp(
         parse_time(reference_time)
     )
 
@@ -581,17 +608,18 @@ def process_signal_candles(signal, df):
             parse_time(signal["last_candle_time"])
         )
     else:
-        last_time = signal_time
+        last_time = entry_time
 
+    # Process only candles opened after the entry boundary
+    # and after the last candle already processed.
     data = data[
-        (data["open_time"] > signal_time)
+        (data["open_time"] > entry_time)
         & (data["open_time"] > last_time)
     ]
 
     data = data.sort_values("open_time")
 
     for _, candle in data.iterrows():
-
         candle_events = update_signal(
             signal_id=signal["id"],
             high=float(candle["high"]),
@@ -635,7 +663,6 @@ def monitor_crypto_sync():
     market_data = {}
 
     for symbol in symbols:
-
         try:
             market_data[symbol] = get_market_data(
                 symbol=symbol,
@@ -650,7 +677,6 @@ def monitor_crypto_sync():
             )
 
     for signal in signals:
-
         df = market_data.get(signal["symbol"])
 
         if df is None:
@@ -708,7 +734,6 @@ def monitor_forex_sync():
     market_data = {}
 
     for symbol in symbols:
-
         try:
             market_data[symbol] = get_forex_data(
                 symbol=symbol,
@@ -723,7 +748,6 @@ def monitor_forex_sync():
             )
 
     for signal in signals:
-
         df = market_data.get(signal["symbol"])
 
         if df is None:
@@ -865,7 +889,6 @@ async def start_command(
 ):
 
     chat_id = update.effective_chat.id
-
     save_subscriber(chat_id)
 
     await update.message.reply_text(
@@ -878,7 +901,8 @@ async def start_command(
         "/scanforex - Scan Forex now\n"
         "/testforex - Test Forex data connection\n"
         "/performance - Signal tracking statistics\n\n"
-        "Signals use paper market-entry tracking.\n"
+        "Crypto uses simulated Binance bid/ask entries.\n"
+        "Forex uses last closed 1m candle reference entries.\n"
         "Quality Score is not a verified probability of profit.\n\n"
         "PAPER ONLY. No automatic trading."
     )
@@ -903,11 +927,12 @@ async def status_command(
         f"Forex API: {forex_status}\n"
         "Forex scan: Every 15 minutes, "
         "Monday-Friday, 07:00-20:00 Zurich time\n"
-        "Forex monitoring: Every 30 minutes\n\n"
+        "Forex monitoring: Every 15 minutes\n\n"
         "Crypto pairs: BTC, ETH, SOL\n"
         "Forex pairs: EUR/USD, GBP/USD, EUR/GBP, "
         "USD/CHF, EUR/CHF\n\n"
-        "Entry: Market-side paper quote\n"
+        "Crypto entry: Binance bid/ask paper reference\n"
+        "Forex entry: Last closed 1m candle reference\n"
         "Gold: Not enabled\n"
         "Automatic trading: Disabled\n"
         "Mode: PAPER ONLY"
@@ -924,9 +949,7 @@ async def scan_command(
     )
 
     try:
-        signals = await asyncio.to_thread(
-            scan_market
-        )
+        signals = await asyncio.to_thread(scan_market)
 
         if not signals:
             await update.message.reply_text(
@@ -1022,26 +1045,6 @@ async def test_forex_command(
 
         latest = df.iloc[-1]
 
-        quote_status = "Not tested"
-
-        try:
-            quote = await asyncio.to_thread(
-                get_forex_execution_quote,
-                "EUR/USD",
-            )
-
-            quote_status = (
-                f"Bid: {format_price(quote['bid'])}\n"
-                f"Ask: {format_price(quote['ask'])}\n"
-                f"Spread: {format_price(quote['spread'])}"
-            )
-
-        except Exception as quote_error:
-            quote_status = (
-                "Bid/ask unavailable: "
-                + str(quote_error)
-            )
-
         await update.message.reply_text(
             "Forex API connection test\n\n"
             "Time-series data: Successful\n"
@@ -1049,7 +1052,8 @@ async def test_forex_command(
             f"Latest candle close: "
             f"{format_price(latest['close'])}\n"
             f"Candles received: {len(df)}\n\n"
-            f"Execution quote test:\n{quote_status}"
+            "Forex entry mode: PAPER_REFERENCE\n"
+            "Bid/ask quote is not required."
         )
 
     except Exception:
@@ -1096,6 +1100,7 @@ async def performance_command(
             "TP1 and TP2 are milestones, not separate wins.\n"
             "Score bands are descriptive statistics, not "
             "proof of future profitability.\n"
+            "Forex paper reference entries exclude spread/slippage.\n"
             "Paper tracking only."
         )
 
@@ -1149,7 +1154,6 @@ def main():
             "Install python-telegram-bot[job-queue]."
         )
 
-    # Telegram commands
     application.add_handler(
         CommandHandler("start", start_command)
     )
@@ -1176,7 +1180,6 @@ def main():
 
     application.add_error_handler(error_handler)
 
-    # Crypto scanner
     application.job_queue.run_repeating(
         crypto_scan_job,
         interval=CRYPTO_SCAN_INTERVAL,
@@ -1188,7 +1191,6 @@ def main():
         },
     )
 
-    # Forex scanner
     application.job_queue.run_repeating(
         forex_scan_job,
         interval=FOREX_SCAN_INTERVAL,
@@ -1200,7 +1202,6 @@ def main():
         },
     )
 
-    # Crypto monitor
     application.job_queue.run_repeating(
         crypto_monitor_job,
         interval=CRYPTO_MONITOR_INTERVAL,
@@ -1212,7 +1213,6 @@ def main():
         },
     )
 
-    # Forex monitor
     application.job_queue.run_repeating(
         forex_monitor_job,
         interval=FOREX_MONITOR_INTERVAL,
@@ -1226,6 +1226,7 @@ def main():
 
     logger.info("MarketScope starting...")
     logger.info("Database path: %s", DB_PATH)
+    logger.info("Forex monitor interval: %s seconds", FOREX_MONITOR_INTERVAL)
 
     application.run_polling()
 
