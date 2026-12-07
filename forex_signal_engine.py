@@ -1,4 +1,3 @@
-
 import logging
 from datetime import datetime, timezone
 
@@ -724,6 +723,19 @@ def analyze_forex_symbol(symbol):
         ) <= 0:
             return None
 
+        # The reference entry is the close of this fully closed
+        # 1-minute candle. Keep both timestamps separate from the
+        # later scan-processing time so monitoring starts with the
+        # first candle after the reference candle.
+        entry_candle_open_time = pd.Timestamp(
+            latest_1m["open_time"]
+        ).isoformat()
+
+        entry_time = (
+            pd.Timestamp(latest_1m["open_time"])
+            + pd.Timedelta(minutes=1)
+        ).isoformat()
+
         return {
             "symbol": symbol,
             "direction": direction,
@@ -740,6 +752,8 @@ def analyze_forex_symbol(symbol):
             "atr_ratio": quality["atr_ratio"],
             "trend_5m": trend_5m,
             "trend_15m": trend_15m,
+            "entry_candle_open_time": entry_candle_open_time,
+            "entry_time": entry_time,
             "time": datetime.now(
                 timezone.utc
             ).isoformat(),
