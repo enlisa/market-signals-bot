@@ -1,4 +1,3 @@
-
 import os
 import asyncio
 import json
@@ -258,17 +257,29 @@ def prepare_forex_reference_entry(signal):
     prepared["spread"] = None
     prepared["risk_reward"] = 4.0
 
-    # Use the signal creation timestamp as a conservative
-    # monitoring boundary. Candles opened before this time
-    # will not be used to evaluate the signal.
+    # The entry is the close of the last fully closed 1m candle.
+    # Use its actual candle timestamps, not the later scan time.
+    entry_candle_open_time = signal.get(
+        "entry_candle_open_time"
+    )
+
+    if not entry_candle_open_time:
+        raise ValueError(
+            "Forex signal is missing entry_candle_open_time"
+        )
+
     entry_time = parse_time(
-        signal.get("time") or signal.get("signal_time")
+        signal.get("entry_time")
+        or (
+            pd.Timestamp(entry_candle_open_time)
+            + pd.Timedelta(minutes=1)
+        ).isoformat()
     )
 
     prepared["entry_time"] = entry_time.isoformat()
-
-    # signal_tracker uses this as the first candle boundary.
-    prepared["entry_candle_open_time"] = entry_time.isoformat()
+    prepared["entry_candle_open_time"] = (
+        pd.Timestamp(entry_candle_open_time).isoformat()
+    )
 
     return prepared, reference_entry, entry_time
 
@@ -591,31 +602,35 @@ def process_signal_candles(signal, df):
         data["open_time"] < current_minute
     ]
 
-    reference_time = (
-        signal.get("entry_time")
-        or signal.get("signal_time")
-    )
-
-    if not reference_time:
-        return events
-
-    entry_time = pd.Timestamp(
-        parse_time(reference_time)
-    )
-
+    # PAPER_REFERENCE stores the entry candle's OPEN timestamp
+    # as last_candle_time. In that mode, use this checkpoint alone:
+    # the first candle after the reference candle may open exactly
+    # at entry_time and must not be skipped.
     if signal.get("last_candle_time"):
         last_time = pd.Timestamp(
             parse_time(signal["last_candle_time"])
         )
+        data = data[
+            data["open_time"] > last_time
+        ]
     else:
-        last_time = entry_time
+        # MARKET entries (Crypto) have no reference candle checkpoint.
+        # Only evaluate candles that opened after the quote timestamp.
+        reference_time = (
+            signal.get("entry_time")
+            or signal.get("signal_time")
+        )
 
-    # Process only candles opened after the entry boundary
-    # and after the last candle already processed.
-    data = data[
-        (data["open_time"] > entry_time)
-        & (data["open_time"] > last_time)
-    ]
+        if not reference_time:
+            return events
+
+        entry_time = pd.Timestamp(
+            parse_time(reference_time)
+        )
+
+        data = data[
+            data["open_time"] > entry_time
+        ]
 
     data = data.sort_values("open_time")
 
