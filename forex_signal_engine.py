@@ -16,8 +16,185 @@ from indicators import calculate_indicators
 logger = logging.getLogger("MarketScope.Forex")
 
 MIN_SCORE = 80
-MIN_RISK_REWARD = 2.0
 ATR_MULTIPLIER = 1.5
+
+# Risk/reward levels relative to initial risk.
+TP1_R = 2.0
+TP2_R = 3.0
+TP3_R = 4.0
+
+MIN_CANDLES = 200
+
+
+# =========================================================
+# DATA VALIDATION
+# =========================================================
+
+def validate_forex_data(df):
+    if df is None or df.empty:
+        raise ValueError("No Forex data received")
+
+    data = df.copy()
+
+    required_columns = [
+        "open_time",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ]
+
+    missing = [
+        column
+        for column in required_columns
+        if column not in data.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Missing Forex columns: {missing}"
+        )
+
+    data["open_time"] = pd.to_datetime(
+        data["open_time"],
+        utc=True,
+        errors="coerce",
+    )
+
+    for column in [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ]:
+        data[column] = pd.to_numeric(
+            data[column],
+            errors="coerce",
+        )
+
+    data = data.replace(
+        [float("inf"), float("-inf")],
+        float("nan"),
+    )
+
+    data = data.dropna(
+        subset=required_columns
+    )
+
+    data = data.sort_values(
+        "open_time"
+    )
+
+    data = data.drop_duplicates(
+        subset=["open_time"],
+        keep="last",
+    )
+
+    invalid = (
+        (data["open"] <= 0)
+        | (data["high"] <= 0)
+        | (data["low"] <= 0)
+        | (data["close"] <= 0)
+        | (data["volume"] < 0)
+        | (data["high"] < data["low"])
+        | (data["high"] < data["open"])
+        | (data["high"] < data["close"])
+        | (data["low"] > data["open"])
+        | (data["low"] > data["close"])
+    )
+
+    data = data.loc[
+        ~invalid
+    ].copy()
+
+    return data.reset_index(drop=True)
+
+
+# =========================================================
+# COMPLETE RESAMPLED CANDLE VALIDATION
+# =========================================================
+
+def keep_complete_timeframes(
+    original_1m,
+    resampled,
+    minutes,
+):
+    """
+    Keep only resampled candles containing every expected
+    1-minute timestamp.
+
+    Example:
+        A complete 5m candle must contain:
+        10:00, 10:01, 10:02, 10:03, 10:04.
+
+        A complete 15m candle must contain all 15 minutes.
+    """
+
+    if (
+        original_1m is None
+        or original_1m.empty
+        or resampled is None
+        or resampled.empty
+    ):
+        return pd.DataFrame()
+
+    source = original_1m.copy()
+    result = resampled.copy()
+
+    source["open_time"] = pd.to_datetime(
+        source["open_time"],
+        utc=True,
+    )
+
+    result["open_time"] = pd.to_datetime(
+        result["open_time"],
+        utc=True,
+    )
+
+    source_times = set(
+        source["open_time"].tolist()
+    )
+
+    complete_starts = []
+
+    for candle_start in result["open_time"]:
+        candle_start = candle_start.floor(
+            f"{minutes}min"
+        )
+
+        expected_times = [
+            candle_start + pd.Timedelta(minutes=i)
+            for i in range(minutes)
+        ]
+
+        if all(
+            timestamp in source_times
+            for timestamp in expected_times
+        ):
+            complete_starts.append(candle_start)
+
+    result["open_time"] = result[
+        "open_time"
+    ].dt.floor(
+        f"{minutes}min"
+    )
+
+    result = result[
+        result["open_time"].isin(
+            complete_starts
+        )
+    ].copy()
+
+    result = result.sort_values(
+        "open_time"
+    ).drop_duplicates(
+        subset=["open_time"],
+        keep="last",
+    )
+
+    return result.reset_index(drop=True)
 
 
 # =========================================================
@@ -27,55 +204,75 @@ ATR_MULTIPLIER = 1.5
 def prepare_timeframes(df):
     """
     Prepare closed 1m, 5m and 15m candles.
+
+    The data provider already excludes unfinished 1m candles.
+    This function applies an additional time check and validates
+    the completeness of higher timeframes.
     """
 
-    if df is None or df.empty:
-        raise ValueError("No Forex data received")
+    data = validate_forex_data(df)
 
-    now = pd.Timestamp.now(tz="UTC")
-
-    data = df.copy()
-
-    data["open_time"] = pd.to_datetime(
-        data["open_time"],
-        utc=True,
+    now = pd.Timestamp.now(
+        tz="UTC"
     )
 
-    data = data.sort_values("open_time")
-
-    # Remove unfinished 1-minute candle.
     current_minute = now.floor("min")
 
+    # Remove any unfinished 1m candle.
     data = data[
         data["open_time"] < current_minute
     ].copy()
 
+    data = data.reset_index(
+        drop=True
+    )
+
+    if data.empty:
+        raise ValueError(
+            "No completed 1m Forex candles"
+        )
+
     # Build higher timeframes locally.
-    data_5m = resample_forex_data(
+    raw_5m = resample_forex_data(
         data,
         "5min",
     )
 
-    data_15m = resample_forex_data(
+    raw_15m = resample_forex_data(
         data,
         "15min",
     )
 
-    # Remove unfinished 5-minute candles.
+    # Keep only candles with every expected 1m candle.
+    data_5m = keep_complete_timeframes(
+        data,
+        raw_5m,
+        5,
+    )
+
+    data_15m = keep_complete_timeframes(
+        data,
+        raw_15m,
+        15,
+    )
+
+    # Additional protection against unfinished timeframes.
     current_5m = now.floor("5min")
+    current_15m = now.floor("15min")
 
     data_5m = data_5m[
         data_5m["open_time"] < current_5m
     ].copy()
 
-    # Remove unfinished 15-minute candles.
-    current_15m = now.floor("15min")
-
     data_15m = data_15m[
         data_15m["open_time"] < current_15m
     ].copy()
 
-    return data, data_5m, data_15m
+    return (
+        data.reset_index(drop=True),
+        data_5m.reset_index(drop=True),
+        data_15m.reset_index(drop=True),
+    )
 
 
 # =========================================================
@@ -83,15 +280,41 @@ def prepare_timeframes(df):
 # =========================================================
 
 def analyze_dataframe(df):
-
-    if df is None or len(df) < 200:
+    if df is None or len(df) < MIN_CANDLES:
         raise ValueError(
             "Insufficient candles for indicator calculation"
         )
 
-    return calculate_indicators(
+    result = calculate_indicators(
         df.copy()
     )
+
+    if result is None or result.empty:
+        raise ValueError(
+            "Forex indicator calculation failed"
+        )
+
+    return result
+
+
+# =========================================================
+# INDICATOR VALIDATION
+# =========================================================
+
+def valid_indicator_values(row, columns):
+    for column in columns:
+        if column not in row.index:
+            return False
+
+        value = pd.to_numeric(
+            row[column],
+            errors="coerce",
+        )
+
+        if pd.isna(value):
+            return False
+
+    return True
 
 
 # =========================================================
@@ -112,17 +335,62 @@ def calculate_forex_score(
         Volatility quality:       20
         Entry confirmation:       20
 
-    Total: 100
+    Total: 100.
 
-    Forex volume is not scored because the available
-    feed may not provide centralized market volume.
+    Centralized Forex volume is not available in this feed,
+    so volume is not included in the score.
     """
+
+    if (
+        len(data_1m) < 2
+        or data_5m.empty
+        or data_15m.empty
+    ):
+        raise ValueError(
+            "Insufficient data for Forex scoring"
+        )
 
     latest_1m = data_1m.iloc[-1]
     previous_1m = data_1m.iloc[-2]
 
     latest_5m = data_5m.iloc[-1]
     latest_15m = data_15m.iloc[-1]
+
+    required = [
+        "close",
+        "ema20",
+        "trend",
+    ]
+
+    if not valid_indicator_values(
+        latest_5m,
+        required,
+    ):
+        raise ValueError("Invalid 5m indicators")
+
+    if not valid_indicator_values(
+        latest_15m,
+        required,
+    ):
+        raise ValueError("Invalid 15m indicators")
+
+    if not valid_indicator_values(
+        latest_1m,
+        [
+            "close",
+            "ema20",
+            "rsi14",
+            "rsi_momentum",
+            "atr14",
+        ],
+    ):
+        raise ValueError("Invalid 1m indicators")
+
+    if not valid_indicator_values(
+        previous_1m,
+        ["ema20"],
+    ):
+        raise ValueError("Invalid previous 1m EMA")
 
     score = 0
     breakdown = {}
@@ -155,7 +423,6 @@ def calculate_forex_score(
     confirmation_score = 0
 
     if direction == "LONG":
-
         if latest_15m["close"] > latest_15m["ema20"]:
             confirmation_score += 10
 
@@ -163,7 +430,6 @@ def calculate_forex_score(
             confirmation_score += 10
 
     else:
-
         if latest_15m["close"] < latest_15m["ema20"]:
             confirmation_score += 10
 
@@ -178,12 +444,16 @@ def calculate_forex_score(
     # -----------------------------------------------------
 
     rsi = float(latest_1m["rsi14"])
-    rsi_momentum = float(latest_1m["rsi_momentum"])
+    rsi_momentum = float(
+        latest_1m["rsi_momentum"]
+    )
+
+    if not 0 <= rsi <= 100:
+        raise ValueError("Invalid Forex RSI value")
 
     momentum_score = 0
 
     if direction == "LONG":
-
         if 50 < rsi < 68:
             momentum_score += 8
 
@@ -191,7 +461,6 @@ def calculate_forex_score(
             momentum_score += 7
 
     else:
-
         if 32 < rsi < 50:
             momentum_score += 8
 
@@ -208,16 +477,25 @@ def calculate_forex_score(
     atr = float(latest_1m["atr14"])
     price = float(latest_1m["close"])
 
-    atr_median = float(
-        data_1m["atr14"].tail(50).median()
-    )
-
-    if atr <= 0 or atr_median <= 0 or price <= 0:
+    if atr <= 0 or price <= 0:
         raise ValueError(
-            "Invalid Forex volatility data"
+            "Invalid Forex price or ATR"
         )
 
-    # Compare current ATR with its recent median.
+    atr_history = pd.to_numeric(
+        data_1m["atr14"],
+        errors="coerce",
+    ).dropna()
+
+    atr_median = float(
+        atr_history.tail(50).median()
+    )
+
+    if pd.isna(atr_median) or atr_median <= 0:
+        raise ValueError(
+            "Invalid Forex ATR median"
+        )
+
     atr_ratio = atr / atr_median
 
     volatility_score = 0
@@ -247,10 +525,11 @@ def calculate_forex_score(
     entry_score = 0
 
     ema20 = float(latest_1m["ema20"])
-    previous_ema20 = float(previous_1m["ema20"])
+    previous_ema20 = float(
+        previous_1m["ema20"]
+    )
 
     if direction == "LONG":
-
         if price > ema20:
             entry_score += 10
 
@@ -258,7 +537,6 @@ def calculate_forex_score(
             entry_score += 10
 
     else:
-
         if price < ema20:
             entry_score += 10
 
@@ -280,9 +558,7 @@ def calculate_forex_score(
 # =========================================================
 
 def analyze_forex_symbol(symbol):
-
     try:
-
         # One Twelve Data request per pair.
         raw_data = get_forex_data(
             symbol=symbol,
@@ -292,7 +568,7 @@ def analyze_forex_symbol(symbol):
 
         if raw_data is None or raw_data.empty:
             logger.warning(
-                "%s: no market data received",
+                "%s: no Forex data received",
                 symbol,
             )
             return None
@@ -302,12 +578,12 @@ def analyze_forex_symbol(symbol):
         )
 
         if (
-            len(data_1m) < 200
-            or len(data_5m) < 200
-            or len(data_15m) < 200
+            len(data_1m) < MIN_CANDLES
+            or len(data_5m) < MIN_CANDLES
+            or len(data_15m) < MIN_CANDLES
         ):
             logger.info(
-                "%s: insufficient candles "
+                "%s: insufficient complete candles "
                 "(1m=%s, 5m=%s, 15m=%s)",
                 symbol,
                 len(data_1m),
@@ -316,7 +592,7 @@ def analyze_forex_symbol(symbol):
             )
             return None
 
-        # Calculate indicators.
+        # Calculate indicators independently per timeframe.
         df_1m = analyze_dataframe(data_1m)
         df_5m = analyze_dataframe(data_5m)
         df_15m = analyze_dataframe(data_15m)
@@ -324,6 +600,35 @@ def analyze_forex_symbol(symbol):
         latest_1m = df_1m.iloc[-1]
         latest_5m = df_5m.iloc[-1]
         latest_15m = df_15m.iloc[-1]
+
+        required = [
+            "close",
+            "ema20",
+            "trend",
+        ]
+
+        if not valid_indicator_values(
+            latest_5m,
+            required,
+        ):
+            return None
+
+        if not valid_indicator_values(
+            latest_15m,
+            required,
+        ):
+            return None
+
+        if not valid_indicator_values(
+            latest_1m,
+            [
+                "close",
+                "ema20",
+                "rsi14",
+                "atr14",
+            ],
+        ):
+            return None
 
         trend_5m = latest_5m["trend"]
         trend_15m = latest_15m["trend"]
@@ -333,15 +638,11 @@ def analyze_forex_symbol(symbol):
         rsi = float(latest_1m["rsi14"])
         atr = float(latest_1m["atr14"])
 
-        values = [price, ema20, rsi, atr]
-
-        if not all(
-            pd.notna(value)
-            for value in values
+        if (
+            price <= 0
+            or atr <= 0
+            or not 0 <= rsi <= 100
         ):
-            return None
-
-        if price <= 0 or atr <= 0:
             return None
 
         direction = None
@@ -367,7 +668,6 @@ def analyze_forex_symbol(symbol):
         if direction is None:
             return None
 
-        # Calculate quality score.
         quality = calculate_forex_score(
             direction,
             df_1m,
@@ -384,7 +684,6 @@ def analyze_forex_symbol(symbol):
             score,
         )
 
-        # Reject signals below the threshold.
         if score < MIN_SCORE:
             logger.info(
                 "%s rejected: score %s below %s",
@@ -401,22 +700,20 @@ def analyze_forex_symbol(symbol):
         risk = atr * ATR_MULTIPLIER
 
         if direction == "LONG":
-
             entry = price
             stop_loss = entry - risk
 
-            tp1 = entry + (risk * 2)
-            tp2 = entry + (risk * 3)
-            tp3 = entry + (risk * 4)
+            tp1 = entry + risk * TP1_R
+            tp2 = entry + risk * TP2_R
+            tp3 = entry + risk * TP3_R
 
         else:
-
             entry = price
             stop_loss = entry + risk
 
-            tp1 = entry - (risk * 2)
-            tp2 = entry - (risk * 3)
-            tp3 = entry - (risk * 4)
+            tp1 = entry - risk * TP1_R
+            tp2 = entry - risk * TP2_R
+            tp3 = entry - risk * TP3_R
 
         if min(
             entry,
@@ -435,7 +732,7 @@ def analyze_forex_symbol(symbol):
             "tp1": round(tp1, 6),
             "tp2": round(tp2, 6),
             "tp3": round(tp3, 6),
-            "risk_reward": MIN_RISK_REWARD,
+            "risk_reward": TP3_R,
             "rsi": round(rsi, 2),
             "atr": round(atr, 6),
             "quality_score": score,
@@ -462,11 +759,9 @@ def analyze_forex_symbol(symbol):
 # =========================================================
 
 def scan_forex_market():
-
     signals = []
 
     for symbol in FOREX_SYMBOLS:
-
         signal = analyze_forex_symbol(symbol)
 
         if signal:
@@ -475,8 +770,11 @@ def scan_forex_market():
     return signals
 
 
-if __name__ == "__main__":
+# =========================================================
+# LOCAL TEST
+# =========================================================
 
+if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
     )
