@@ -4,7 +4,8 @@ import logging
 import requests
 import pandas as pd
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+
 
 API_URL = "https://api.twelvedata.com/time_series"
 
@@ -35,8 +36,14 @@ def validate_ohlc(df, symbol):
         "close",
     ]
 
+    if df is None or df.empty:
+        raise ValueError(
+            f"No Forex data received for {symbol}"
+        )
+
     missing = [
-        column for column in required
+        column
+        for column in required
         if column not in df.columns
     ]
 
@@ -47,40 +54,40 @@ def validate_ohlc(df, symbol):
 
     data = df.copy()
 
-    for column in ["open", "high", "low", "close"]:
-        data[column] = pd.to_numeric(
-            data[column],
-            errors="coerce",
-        )
-
     data["open_time"] = pd.to_datetime(
         data["open_time"],
         utc=True,
         errors="coerce",
     )
 
-    data = data.dropna(
-        subset=[
-            "open_time",
-            "open",
-            "high",
-            "low",
-            "close",
-        ]
+    for column in [
+        "open",
+        "high",
+        "low",
+        "close",
+    ]:
+        data[column] = pd.to_numeric(
+            data[column],
+            errors="coerce",
+        )
+
+    data = data.replace(
+        [float("inf"), float("-inf")],
+        float("nan"),
     )
 
-    # Reject zero or negative prices.
-    positive_prices = (
+    data = data.dropna(
+        subset=required
+    )
+
+    valid_prices = (
         (data["open"] > 0)
         & (data["high"] > 0)
         & (data["low"] > 0)
         & (data["close"] > 0)
     )
 
-    data = data.loc[positive_prices].copy()
-
-    # Validate candle relationships.
-    valid_candles = (
+    valid_relationships = (
         (data["high"] >= data["low"])
         & (data["high"] >= data["open"])
         & (data["high"] >= data["close"])
@@ -88,21 +95,18 @@ def validate_ohlc(df, symbol):
         & (data["low"] <= data["close"])
     )
 
-    data = data.loc[valid_candles].copy()
+    data = data.loc[
+        valid_prices & valid_relationships
+    ].copy()
 
-    data = data.sort_values("open_time")
+    data = data.sort_values(
+        "open_time"
+    )
 
     data = data.drop_duplicates(
         subset=["open_time"],
         keep="last",
     )
-
-    data = data.reset_index(drop=True)
-
-    if data.empty:
-        raise ValueError(
-            f"No valid Forex OHLC candles for {symbol}"
-        )
 
     if "volume" not in data.columns:
         data["volume"] = 0.0
@@ -111,6 +115,24 @@ def validate_ohlc(df, symbol):
             data["volume"],
             errors="coerce",
         ).fillna(0.0)
+
+        data["volume"] = data["volume"].replace(
+            [float("inf"), float("-inf")],
+            0.0,
+        )
+
+        data["volume"] = data["volume"].clip(
+            lower=0
+        )
+
+    data = data.reset_index(
+        drop=True
+    )
+
+    if data.empty:
+        raise ValueError(
+            f"No valid Forex OHLC candles for {symbol}"
+        )
 
     return data[[
         "open_time",
@@ -131,8 +153,9 @@ def get_forex_data(
     interval="1min",
     outputsize=5000,
 ):
-
-    api_key = os.getenv("TWELVE_DATA_API_KEY")
+    api_key = os.getenv(
+        "TWELVE_DATA_API_KEY"
+    )
 
     if not api_key:
         raise ValueError(
@@ -205,28 +228,29 @@ def get_forex_data(
         )
 
     try:
-        data = response.json()
+        payload = response.json()
 
     except ValueError:
         raise ValueError(
-            f"Invalid JSON response from Twelve Data "
-            f"for {symbol}"
+            f"Invalid JSON response from Twelve Data for {symbol}"
         ) from None
 
-    if not isinstance(data, dict):
+    if not isinstance(payload, dict):
         raise ValueError(
             f"Unexpected Twelve Data response for {symbol}"
         )
 
-    if data.get("status") == "error" or "values" not in data:
-
-        message = data.get(
+    if (
+        payload.get("status") == "error"
+        or "values" not in payload
+    ):
+        message = payload.get(
             "message",
             "Unknown Twelve Data error",
         )
 
         logger.error(
-            "Twelve Data returned an error for %s: %s",
+            "Twelve Data error for %s: %s",
             symbol,
             message,
         )
@@ -235,7 +259,7 @@ def get_forex_data(
             f"Twelve Data error for {symbol}: {message}"
         )
 
-    values = data.get("values")
+    values = payload.get("values")
 
     if not isinstance(values, list) or not values:
         raise ValueError(
@@ -249,29 +273,34 @@ def get_forex_data(
             f"Missing datetime column for {symbol}"
         )
 
-    df = df.rename(columns={
-        "datetime": "open_time",
-    })
-
-    # Forex has no centralized exchange volume.
-    df["volume"] = 0.0
-
-    df = validate_ohlc(df, symbol)
-
-    # Only use fully closed 1-minute candles.
-    now = datetime.now(timezone.utc)
-
-    latest_completed_minute = pd.Timestamp(
-        now.replace(second=0, microsecond=0)
+    df = df.rename(
+        columns={
+            "datetime": "open_time",
+        }
     )
 
-    # A candle opened at 13:06 is complete at 13:07.
-    # A candle opened at 13:07 is still forming.
+    # Forex does not have centralized exchange volume.
+    df["volume"] = 0.0
+
+    df = validate_ohlc(
+        df,
+        symbol,
+    )
+
+    # Only use fully closed 1-minute candles.
+    now = pd.Timestamp.now(
+        tz="UTC"
+    )
+
+    current_minute = now.floor("min")
+
     df = df[
-        df["open_time"] < latest_completed_minute
+        df["open_time"] < current_minute
     ].copy()
 
-    df = df.reset_index(drop=True)
+    df = df.reset_index(
+        drop=True
+    )
 
     if df.empty:
         raise ValueError(
@@ -293,7 +322,6 @@ def get_forex_data(
 # =========================================================
 
 def resample_forex_data(df, timeframe):
-
     timeframe_minutes = {
         "5min": 5,
         "15min": 15,
@@ -309,103 +337,71 @@ def resample_forex_data(df, timeframe):
             "Cannot resample empty Forex data"
         )
 
-    required_columns = [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
+    minutes_required = timeframe_minutes[
+        timeframe
     ]
 
-    missing = [
-        column for column in required_columns
-        if column not in df.columns
-    ]
+    data = validate_ohlc(
+        df,
+        "resampling",
+    )
 
-    if missing:
+    data = data.sort_values(
+        "open_time"
+    ).reset_index(
+        drop=True
+    )
+
+    # Group each 1m candle into its timeframe bucket.
+    data["bucket"] = data["open_time"].dt.floor(
+        timeframe
+    )
+
+    # Build exact expected timestamps for each bucket.
+    source_times = set(
+        data["open_time"].tolist()
+    )
+
+    complete_buckets = []
+
+    for bucket_start in data["bucket"].drop_duplicates():
+        expected_times = {
+            bucket_start + pd.Timedelta(minutes=i)
+            for i in range(minutes_required)
+        }
+
+        if expected_times.issubset(source_times):
+            complete_buckets.append(
+                bucket_start
+            )
+
+    if not complete_buckets:
         raise ValueError(
-            f"Missing columns for resampling: {missing}"
+            f"No complete {timeframe} Forex candles available"
         )
 
-    data = df.copy()
-
-    data["open_time"] = pd.to_datetime(
-        data["open_time"],
-        utc=True,
-        errors="coerce",
+    # Aggregate OHLC only after identifying complete buckets.
+    grouped = data[
+        data["bucket"].isin(complete_buckets)
+    ].groupby(
+        "bucket",
+        sort=True,
     )
 
-    for column in ["open", "high", "low", "close"]:
-        data[column] = pd.to_numeric(
-            data[column],
-            errors="coerce",
-        )
-
-    if "volume" not in data.columns:
-        data["volume"] = 0.0
-
-    data["volume"] = pd.to_numeric(
-        data["volume"],
-        errors="coerce",
-    ).fillna(0.0)
-
-    data = data.dropna(
-        subset=[
-            "open_time",
-            "open",
-            "high",
-            "low",
-            "close",
-        ]
+    result = grouped.agg(
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
     )
 
-    data = data.sort_values("open_time")
+    result = result.reset_index()
 
-    data = data.drop_duplicates(
-        subset=["open_time"],
-        keep="last",
-    )
-
-    if data.empty:
-        raise ValueError(
-            "No valid Forex data available for resampling"
-        )
-
-    data = data.set_index("open_time")
-
-    minutes_required = timeframe_minutes[timeframe]
-
-    # Resample OHLC values.
-    result = data.resample(
-        timeframe,
-        label="left",
-        closed="left",
-    ).agg({
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-        "volume": "sum",
-    })
-
-    # Count actual one-minute candles in each group.
-    counts = data["close"].resample(
-        timeframe,
-        label="left",
-        closed="left",
-    ).count()
-
-    # Require every minute in the interval.
-    # This prevents incomplete 5m/15m candles from
-    # entering the indicator calculations.
-    result["minute_count"] = counts
-
-    result = result[
-        result["minute_count"] == minutes_required
-    ].copy()
-
-    result = result.drop(
-        columns=["minute_count"]
+    result = result.rename(
+        columns={
+            "bucket": "open_time",
+        }
     )
 
     result = result.dropna(
@@ -417,7 +413,11 @@ def resample_forex_data(df, timeframe):
         ]
     )
 
-    result = result.reset_index()
+    result = result.sort_values(
+        "open_time"
+    ).reset_index(
+        drop=True
+    )
 
     if result.empty:
         raise ValueError(
