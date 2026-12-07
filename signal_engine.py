@@ -2,6 +2,8 @@
 from datetime import datetime, timezone
 import logging
 
+import pandas as pd
+
 from market_data import get_market_data
 from indicators import calculate_indicators
 
@@ -11,8 +13,98 @@ logger = logging.getLogger("MarketScope.Crypto")
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
 MIN_SCORE = 80
-MIN_RISK_REWARD = 2.0
 ATR_MULTIPLIER = 1.5
+
+# Risk/reward levels relative to the initial risk.
+TP1_R = 2.0
+TP2_R = 3.0
+TP3_R = 4.0
+
+
+# =========================================================
+# DATA VALIDATION
+# =========================================================
+
+def validate_market_data(df, symbol, interval):
+    if df is None or df.empty:
+        raise ValueError(
+            f"No data received for {symbol} {interval}"
+        )
+
+    data = df.copy()
+
+    required_columns = [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ]
+
+    missing = [
+        column
+        for column in required_columns
+        if column not in data.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Missing columns for {symbol} {interval}: {missing}"
+        )
+
+    for column in required_columns:
+        data[column] = pd.to_numeric(
+            data[column],
+            errors="coerce",
+        )
+
+    data = data.replace(
+        [float("inf"), float("-inf")],
+        float("nan"),
+    )
+
+    data = data.dropna(
+        subset=required_columns
+    )
+
+    data = data.sort_values(
+        "open_time"
+    ).drop_duplicates(
+        subset=["open_time"],
+        keep="last",
+    )
+
+    data = data.reset_index(drop=True)
+
+    if len(data) < 200:
+        raise ValueError(
+            f"Not enough valid candles for {symbol} {interval}: "
+            f"{len(data)}"
+        )
+
+    invalid_prices = (
+        (data["open"] <= 0)
+        | (data["high"] <= 0)
+        | (data["low"] <= 0)
+        | (data["close"] <= 0)
+        | (data["volume"] < 0)
+        | (data["high"] < data["low"])
+        | (data["high"] < data["open"])
+        | (data["high"] < data["close"])
+        | (data["low"] > data["open"])
+        | (data["low"] > data["close"])
+    )
+
+    data = data.loc[
+        ~invalid_prices
+    ].reset_index(drop=True)
+
+    if len(data) < 200:
+        raise ValueError(
+            f"Not enough valid OHLC candles for {symbol} {interval}"
+        )
+
+    return data
 
 
 # =========================================================
@@ -26,22 +118,44 @@ def analyze_timeframe(symbol, interval):
         limit=250,
     )
 
+    # market_data.py already removes unfinished candles.
+    # Do not remove the last row again.
+    df = validate_market_data(
+        df,
+        symbol,
+        interval,
+    )
+
+    df = calculate_indicators(
+        df.copy()
+    )
+
     if df is None or df.empty:
         raise ValueError(
-            f"No data received for {symbol} {interval}"
+            f"Indicator calculation failed for {symbol} {interval}"
         )
-
-    # Ignore the currently forming candle.
-    df = df.iloc[:-1].copy()
-
-    if len(df) < 200:
-        raise ValueError(
-            f"Not enough closed candles for {symbol} {interval}"
-        )
-
-    df = calculate_indicators(df)
 
     return df
+
+
+# =========================================================
+# INDICATOR VALIDATION
+# =========================================================
+
+def valid_indicator_values(row, columns):
+    for column in columns:
+        if column not in row.index:
+            return False
+
+        value = pd.to_numeric(
+            row[column],
+            errors="coerce",
+        )
+
+        if pd.isna(value) or not pd.notna(value):
+            return False
+
+    return True
 
 
 # =========================================================
@@ -54,24 +168,64 @@ def calculate_signal_score(
     data_5m,
     data_1m,
 ):
-    score = 0
-    breakdown = {}
-
     latest_15m = data_15m.iloc[-1]
     latest_5m = data_5m.iloc[-1]
 
     latest_1m = data_1m.iloc[-1]
     previous_1m = data_1m.iloc[-2]
 
+    required = [
+        "close",
+        "ema20",
+        "trend",
+        "rsi14",
+    ]
+
+    if not valid_indicator_values(
+        latest_15m,
+        required,
+    ):
+        raise ValueError("Invalid 15m indicators")
+
+    if not valid_indicator_values(
+        latest_5m,
+        required,
+    ):
+        raise ValueError("Invalid 5m indicators")
+
+    if not valid_indicator_values(
+        latest_1m,
+        [
+            "close",
+            "ema20",
+            "rsi14",
+            "rsi_momentum",
+            "atr14",
+            "volume_ratio",
+        ],
+    ):
+        raise ValueError("Invalid 1m indicators")
+
+    if not valid_indicator_values(
+        previous_1m,
+        ["ema20"],
+    ):
+        raise ValueError("Invalid previous 1m EMA")
+
+    score = 0
+    breakdown = {}
+
+    expected_trend = (
+        "BULLISH"
+        if direction == "LONG"
+        else "BEARISH"
+    )
+
     # -----------------------------------------------------
     # 1. TREND STRUCTURE: 25 POINTS
     # -----------------------------------------------------
 
     trend_score = 0
-
-    expected_trend = (
-        "BULLISH" if direction == "LONG" else "BEARISH"
-    )
 
     if latest_15m["trend"] == expected_trend:
         trend_score += 15
@@ -83,7 +237,7 @@ def calculate_signal_score(
     score += trend_score
 
     # -----------------------------------------------------
-    # 2. MULTI-TIMEFRAME CONFIRMATION: 20 POINTS
+    # 2. TIMEFRAME CONFIRMATION: 20 POINTS
     # -----------------------------------------------------
 
     confirmation_score = 0
@@ -135,24 +289,20 @@ def calculate_signal_score(
     # 4. VOLUME: 10 POINTS
     # -----------------------------------------------------
 
-    volume_ratio = latest_1m["volume_ratio"]
+    volume_ratio = float(
+        latest_1m["volume_ratio"]
+    )
 
     volume_score = 0
 
-    if volume_ratio == volume_ratio:
-        volume_ratio = float(volume_ratio)
-
-        if volume_ratio >= 1.5:
-            volume_score = 10
-        elif volume_ratio >= 1.2:
-            volume_score = 8
-        elif volume_ratio >= 1.0:
-            volume_score = 6
-        elif volume_ratio >= 0.8:
-            volume_score = 3
-
-    else:
-        volume_ratio = 0.0
+    if volume_ratio >= 1.5:
+        volume_score = 10
+    elif volume_ratio >= 1.2:
+        volume_score = 8
+    elif volume_ratio >= 1.0:
+        volume_score = 6
+    elif volume_ratio >= 0.8:
+        volume_score = 3
 
     breakdown["volume"] = volume_score
     score += volume_score
@@ -163,6 +313,9 @@ def calculate_signal_score(
 
     price = float(latest_1m["close"])
     atr = float(latest_1m["atr14"])
+
+    if price <= 0 or atr <= 0:
+        raise ValueError("Invalid price or ATR")
 
     atr_percent = (atr / price) * 100
 
@@ -222,14 +375,42 @@ def calculate_signal_score(
 
 def analyze_symbol(symbol):
     try:
-        data_15m = analyze_timeframe(symbol, "15m")
-        data_5m = analyze_timeframe(symbol, "5m")
-        data_1m = analyze_timeframe(symbol, "1m")
+        data_15m = analyze_timeframe(
+            symbol,
+            "15m",
+        )
+
+        data_5m = analyze_timeframe(
+            symbol,
+            "5m",
+        )
+
+        data_1m = analyze_timeframe(
+            symbol,
+            "1m",
+        )
 
         latest_15m = data_15m.iloc[-1]
         latest_5m = data_5m.iloc[-1]
-
         latest_1m = data_1m.iloc[-1]
+
+        required = [
+            "close",
+            "ema20",
+            "rsi14",
+            "atr14",
+            "trend",
+        ]
+
+        if not all(
+            valid_indicator_values(row, required)
+            for row in [
+                latest_15m,
+                latest_5m,
+                latest_1m,
+            ]
+        ):
+            return None
 
         direction_15m = latest_15m["trend"]
         direction_5m = latest_5m["trend"]
@@ -242,16 +423,13 @@ def analyze_symbol(symbol):
         if (
             atr <= 0
             or price <= 0
-            or not all(
-                value == value
-                for value in [ema20, rsi, atr, price]
-            )
+            or not 0 <= rsi <= 100
         ):
             return None
 
         direction = None
 
-        # LONG confirmation
+        # LONG confirmation.
         if (
             direction_15m == "BULLISH"
             and direction_5m == "BULLISH"
@@ -260,7 +438,7 @@ def analyze_symbol(symbol):
         ):
             direction = "LONG"
 
-        # SHORT confirmation
+        # SHORT confirmation.
         elif (
             direction_15m == "BEARISH"
             and direction_5m == "BEARISH"
@@ -288,7 +466,6 @@ def analyze_symbol(symbol):
             score,
         )
 
-        # Only publish high-scoring signals.
         if score < MIN_SCORE:
             logger.info(
                 "%s rejected: score below %s",
@@ -297,21 +474,31 @@ def analyze_symbol(symbol):
             )
             return None
 
+        # -------------------------------------------------
+        # STOP LOSS AND TAKE PROFIT
+        # -------------------------------------------------
+
         risk = atr * ATR_MULTIPLIER
 
         if direction == "LONG":
             stop_loss = price - risk
-            tp1 = price + risk * 2
-            tp2 = price + risk * 3
-            tp3 = price + risk * 4
+            tp1 = price + risk * TP1_R
+            tp2 = price + risk * TP2_R
+            tp3 = price + risk * TP3_R
 
         else:
             stop_loss = price + risk
-            tp1 = price - risk * 2
-            tp2 = price - risk * 3
-            tp3 = price - risk * 4
+            tp1 = price - risk * TP1_R
+            tp2 = price - risk * TP2_R
+            tp3 = price - risk * TP3_R
 
-        if min(price, stop_loss, tp1, tp2, tp3) <= 0:
+        if min(
+            price,
+            stop_loss,
+            tp1,
+            tp2,
+            tp3,
+        ) <= 0:
             return None
 
         return {
@@ -322,7 +509,7 @@ def analyze_symbol(symbol):
             "tp1": round(tp1, 8),
             "tp2": round(tp2, 8),
             "tp3": round(tp3, 8),
-            "risk_reward": MIN_RISK_REWARD,
+            "risk_reward": TP3_R,
             "rsi": round(rsi, 2),
             "atr": round(atr, 8),
             "quality_score": score,
@@ -362,12 +549,16 @@ def scan_market():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(
+        level=logging.INFO,
+    )
 
     results = scan_market()
 
     if not results:
-        print("No signals passed the quality filter.")
+        print(
+            "No signals passed the quality filter."
+        )
 
     for signal in results:
         print(signal)
