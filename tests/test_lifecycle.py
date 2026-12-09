@@ -40,7 +40,7 @@ def publish(direction="LONG", market="CRYPTO", symbol="BTCUSDT", entry=ENTRY,
     sig["time"] = iso(0)
     sid, created = st.register_signal_ex(
         sig, market, execution_price=entry, entry_time=iso(0),
-        entry_mode="MARKET" if market == "CRYPTO" else "PAPER_REFERENCE")
+        entry_mode="LIMIT")
     assert created
     return sid
 
@@ -102,7 +102,7 @@ def test_expiry_clock_starts_at_publication_not_at_signal_time(monkeypatch):
 
     sid, _ = st.register_signal_ex(
         sig, "CRYPTO", execution_price=ENTRY, entry_time=iso(2),
-        entry_mode="MARKET")
+        entry_mode="LIMIT")
 
     assert st.parse_time(row(sid)["expires_at"]) == \
         T0 + timedelta(minutes=17)
@@ -465,7 +465,7 @@ def test_one_open_signal_per_symbol_includes_pending():
     with pytest.raises(st.SignalRejected):
         sig = sample_signal("BTCUSDT", "LONG", ENTRY, RISK, iso(3))
         st.register_signal_ex(sig, "CRYPTO", execution_price=ENTRY,
-                              entry_time=iso(3), entry_mode="MARKET")
+                              entry_time=iso(3), entry_mode="LIMIT")
 
 
 def test_cooldown_applies_after_expiry(monkeypatch):
@@ -476,7 +476,7 @@ def test_cooldown_applies_after_expiry(monkeypatch):
     sig = sample_signal("BTCUSDT", "LONG", ENTRY, RISK, iso(25))
     with pytest.raises(st.SignalRejected) as exc:
         st.register_signal_ex(sig, "CRYPTO", execution_price=ENTRY,
-                              entry_time=iso(25), entry_mode="MARKET")
+                              entry_time=iso(25), entry_mode="LIMIT")
 
     assert exc.value.reason == "cooldown"
 
@@ -512,7 +512,7 @@ def monitored_signal(bot, monkeypatch, spec, direction="LONG"):
     sig["time"] = start.isoformat()
     sid, _ = st.register_signal_ex(
         sig, "CRYPTO", execution_price=ENTRY,
-        entry_time=start.isoformat(), entry_mode="MARKET")
+        entry_time=start.isoformat(), entry_mode="LIMIT")
     # publication is in the past; from here on the real clock applies
     monkeypatch.setattr(st, "utc_now", lambda: datetime.now(timezone.utc))
     monkeypatch.setattr(bot, "get_market_data",

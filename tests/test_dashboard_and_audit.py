@@ -273,7 +273,7 @@ def ev(kind, **signal):
 def test_pending_signal_message(monkeypatch):
     monkeypatch.setattr(config, "ENTRY_MODEL", "PENDING")
     sig = sample_signal("SOLUSDT", "LONG", 60.81, 0.09808)
-    sig.update({"market": "CRYPTO", "rsi": 55})
+    sig.update({"market": "CRYPTO", "rsi": 55, "entry_mode": "LIMIT"})
 
     text = nt.format_signal_message(sig, "CRYPTO")
 
@@ -366,8 +366,7 @@ def test_broadcast_falls_back_to_plain_text_if_html_rejected(monkeypatch):
 # pending-mode publication end to end
 # ---------------------------------------------------------------
 
-@pytest.mark.pending_model
-def test_publish_in_pending_mode_registers_pending_and_says_so(monkeypatch):
+def test_publish_crypto_market_entry_is_active_immediately(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:AAFakeToken_abcdefghijk")
     import main
     monkeypatch.setattr(main, "BROADCAST_DELAY_SECONDS", 0)
@@ -383,11 +382,13 @@ def test_publish_in_pending_mode_registers_pending_and_says_so(monkeypatch):
     asyncio.run(main.publish_new_signals(app, [sig], "CRYPTO"))
 
     text = app.bot.send_message.call_args.kwargs["text"]
-    assert "SIGNAL PUBLISHED — PENDING ENTRY" in text
-    rows = st.get_open_signals()
-    assert [r["status"] for r in rows] == ["PENDING_ENTRY"]
+    assert "CRYPTO PAPER MARKET ENTRY" in text
+    assert "PENDING ENTRY" not in text and "ENTRY ACTIVE" in text
+    row = st.get_open_signals()[0]
+    assert row["status"] == "ACTIVE" and row["entry_mode"] == "MARKET"
+    assert row["entry"] == 100.0           # simulated ask
     d = st.get_dashboard()
-    assert d["pending"] == 1 and d["activated"] == 0
+    assert d["pending"] == 0 and d["activated"] == 1
 
 
 # ---------------------------------------------------------------

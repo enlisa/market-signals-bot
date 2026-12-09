@@ -99,7 +99,7 @@ def test_signal_active_message(market, bot):
     text = bot.format_signal(sig, market)
 
     assert BADGE[market] in text and "MARKETSCOPE" in text
-    assert "🔵 📡 SIGNAL ACTIVE" in text
+    assert "🔵 📡 SIGNAL PUBLISHED — ENTRY ACTIVE" in text
     assert "PAPER ONLY" in text and "No automatic trading" in text
     assert "Risk/Reward to TP3: 1:4" in text
     for key in ("entry", "stop_loss", "tp1", "tp2", "tp3"):

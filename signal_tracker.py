@@ -477,8 +477,14 @@ def register_signal_ex(
 
     # PENDING mode: the expiry clock starts at publication (registration)
     # and is stored, so restarts and notifications never reset it.
+    # Only genuine LIMIT entries wait. MARKET (crypto bid/ask) and
+    # PAPER_REFERENCE (forex last close) are simulated executions at
+    # publication and are ACTIVE immediately.
+    # ENTRY_MODEL=IMMEDIATE is an emergency switch that disables waiting.
     pending_mode = (
-        execution_price is not None and config.ENTRY_MODEL == "PENDING"
+        execution_price is not None
+        and entry_mode == "LIMIT"
+        and config.ENTRY_MODEL == "PENDING"
     )
 
     if pending_mode:
@@ -523,8 +529,9 @@ def register_signal_ex(
 
     tp1_r, tp2_r, tp3_r = config.TP_MULTIPLES
 
-    # MARKET: crypto simulated bid/ask entry.
-    # PAPER_REFERENCE: forex last closed 1m candle close.
+    # MARKET: crypto simulated bid/ask entry (active at publication).
+    # PAPER_REFERENCE: forex last closed 1m candle close (active).
+    # LIMIT: entry level that must be reached later (PENDING_ENTRY).
     # LEGACY: pending-entry behaviour kept for old callers.
     if execution_price is not None:
         actual_entry = float(execution_price)
@@ -533,7 +540,7 @@ def register_signal_ex(
         if actual_entry <= 0:
             raise ValueError("Invalid execution price")
 
-        if mode not in ("MARKET", "PAPER_REFERENCE"):
+        if mode not in ("MARKET", "PAPER_REFERENCE", "LIMIT"):
             raise ValueError("Invalid entry mode")
 
         if direction == "LONG":
@@ -553,14 +560,6 @@ def register_signal_ex(
             status = "PENDING_ENTRY"
             actual_entry_time = None
             cutoff = published_at.replace(second=0, microsecond=0)
-
-            if mode == "PAPER_REFERENCE":
-                reference_open = _try_parse(
-                    signal.get("entry_candle_open_time")
-                )
-
-                if reference_open is not None and reference_open > cutoff:
-                    cutoff = reference_open
 
             last_candle_time = time_string(cutoff)
 
@@ -1714,7 +1713,7 @@ def _summarise(signals, fill_minutes):
     }
 
 
-def get_dashboard(market=None):
+def get_dashboard(market=None, entry_mode=None):
     """
     Read-only statistics for /performance. Every signal is counted exactly
     once, in exactly one outcome. Unfilled/expired and ambiguous signals are
@@ -1736,6 +1735,13 @@ def get_dashboard(market=None):
     if market:
         rows = [r for r in rows if r["market"] == str(market).upper()]
 
+    if entry_mode:
+        wanted = str(entry_mode).upper()
+        rows = [
+            r for r in rows
+            if (r.get("entry_mode") or "LEGACY") == wanted
+        ]
+
     fill_minutes = []
 
     for row in rows:
@@ -1748,4 +1754,26 @@ def get_dashboard(market=None):
         if created and filled and filled >= created:
             fill_minutes.append((filled - created).total_seconds() / 60)
 
-    return _summarise(rows, fill_minutes)
+    summary = _summarise(rows, fill_minutes)
+
+    # Entry models are reported separately: MARKET / PAPER_REFERENCE are
+    # filled at publication, LIMIT entries wait and may expire unfilled.
+    models = {}
+
+    for mode in ("MARKET", "PAPER_REFERENCE", "LIMIT", "LEGACY"):
+        subset = [
+            r for r in rows if (r.get("entry_mode") or "LEGACY") == mode
+        ]
+
+        if subset:
+            part = _summarise(subset, [])
+            models[mode] = {
+                key: part[key] for key in (
+                    "published", "pending", "active", "closed",
+                    "not_filled", "stop_losses", "full_wins", "net_r",
+                )
+            }
+
+    summary["entry_models"] = models
+
+    return summary

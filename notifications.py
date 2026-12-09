@@ -390,16 +390,24 @@ def _mode_note(signal):
     if mode == "MARKET":
         return "Crypto simulated bid/ask entry reference."
 
+    if mode == "LIMIT":
+        return "Limit entry: waits for the entry level."
+
     return "Legacy paper signal."
 
 
 def format_signal_message(signal, market):
     """New signal, restyled. Pending until the entry is reached."""
     score_info = esc(format_score_info(signal))
-    pending = config.ENTRY_MODEL == "PENDING"
+    # Only LIMIT entries wait; MARKET / PAPER_REFERENCE are active at
+    # publication.
+    pending = (
+        signal.get("entry_mode") == "LIMIT"
+        and config.ENTRY_MODEL == "PENDING"
+    )
 
     if market == "CRYPTO":
-        entry_type = "CRYPTO PAPER ENTRY"
+        entry_type = "CRYPTO PAPER MARKET ENTRY"
         entry_note = (
             "Entry reference: Binance ask (LONG) / bid (SHORT) at "
             "publication.\nNo automatic trading."
@@ -444,8 +452,14 @@ def format_signal_message(signal, market):
             "TP/SL events can only follow an ENTRY ACTIVATED message.\n\n"
         )
     else:
-        title = "🔵 📡 SIGNAL ACTIVE"
-        state = "📍 Position: ACTIVE (filled at publication)\n\n"
+        title = "🔵 📡 SIGNAL PUBLISHED — ENTRY ACTIVE"
+        state = (
+            "📍 Position: ACTIVE — simulated market entry filled at "
+            "publication\n\n"
+            if market == "CRYPTO"
+            else "📍 Position: ACTIVE — reference price entry at "
+            "publication\n\n"
+        )
 
     return (
         f"{_header(market)}\n"
@@ -629,6 +643,34 @@ def format_band_lines(bands):
     return "\n".join(lines)
 
 
+def _entry_model_lines(d):
+    models = d.get("entry_models") or {}
+
+    if not models:
+        return []
+
+    names = {
+        "MARKET": "Market entry (filled at publication)",
+        "PAPER_REFERENCE": "Reference entry (filled at publication)",
+        "LIMIT": "Limit entry (waits for entry level)",
+        "LEGACY": "Legacy records",
+    }
+    lines = [bold("Entry models (kept separate)")]
+
+    for mode, m in models.items():
+        net = m["net_r"]
+        net_text = f"{net:+.2f}R" if net is not None else "n/a"
+        lines.append(
+            f"{names[mode]}: {m['published']} signals · "
+            f"unfilled {m['not_filled']} (not losses) · "
+            f"stop losses {m['stop_losses']} · net {net_text}"
+        )
+
+    lines.append("")
+
+    return lines
+
+
 def format_dashboard_message(name, d, include_definitions=False):
     """One /performance message for one scope (ALL, CRYPTO or FOREX)."""
     costs = {
@@ -655,6 +697,7 @@ def format_dashboard_message(name, d, include_definitions=False):
         f"  ❓ Ambiguous (entry+stop one candle): {d['ambiguous']} "
         "(no result)",
         "",
+        *_entry_model_lines(d),
         bold("Closed positions"),
         f"🎯 TP1 reached: {d['tp1_reached']} (partial milestone)",
         f"🥈 TP2 reached: {d['tp2_reached']} (partial milestone)",

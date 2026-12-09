@@ -218,7 +218,7 @@ def test_publish_registers_broadcasts_and_dedupes(
     run(bot.publish_new_signals(app, [crypto_sig()], "CRYPTO"))
     assert app.bot.send_message.await_count == 1
     text = app.bot.send_message.call_args.kwargs["text"]
-    assert "CRYPTO PAPER ENTRY" in text
+    assert "CRYPTO PAPER MARKET ENTRY" in text
     assert app.bot.send_message.call_args.kwargs["parse_mode"] == "HTML"
     assert "not a probability of profit" in text
     assert "Est. cost / risk" in text
