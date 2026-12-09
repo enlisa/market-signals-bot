@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+backtest_results/
+*.db
+*.db-wal
+*.db-shm
+backups/
+.env

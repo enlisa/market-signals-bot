@@ -24,13 +24,13 @@ def test_future_migration_can_add_tables_with_backup(tmp_db, monkeypatch):
         )
 
     monkeypatch.setattr(
-        db, "MIGRATIONS", db.MIGRATIONS + [(5, "future module", m5)]
+        db, "MIGRATIONS", db.MIGRATIONS + [(99, "future module", m5)]
     )
-    monkeypatch.setattr(db, "LATEST_VERSION", 5)
+    monkeypatch.setattr(db, "LATEST_VERSION", 99)
 
     report = db.migrate(tmp_db)
 
-    assert report["applied"] == [5]
+    assert report["applied"] == [99]
     assert report["backup"]  # backup taken before the change
     con = sqlite3.connect(str(tmp_db))
     try:

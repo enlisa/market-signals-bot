@@ -164,6 +164,13 @@ TRACKED_ADDITIVE = {
 EVENTS_REQUIRED = {"id", "signal_id", "event_type", "event_time"}
 EVENTS_ADDITIVE = {"price": "REAL", "details": "TEXT"}
 
+# Columns that older versions of this bot created. They are PRESERVED and
+# tolerated, never required, never created on new databases, never dropped or
+# renamed. Production's signal_events has `event_price` (the older name of
+# `price`); the application writes both so old and new readers agree.
+EVENTS_LEGACY_KNOWN = {"event_price": "REAL"}
+LEGACY_KNOWN = {"signal_events": EVENTS_LEGACY_KNOWN}
+
 SUBSCRIBERS_REQUIRED = {"chat_id", "created_at"}
 SUBSCRIBERS_ADDITIVE = {"blocked_at": "TEXT"}
 
@@ -209,35 +216,75 @@ def table_counts(conn, tables=DATA_TABLES):
     return counts
 
 
-def inspect_schema(conn):
+def _column_info(conn, table):
+    return {
+        row["name"]: row
+        for row in conn.execute(f"PRAGMA table_info({table})")
+    }
+
+
+def inspect_schema_details(conn):
     """
-    Return a list of human-readable problems. Empty list = the existing
-    schema is one of the known legacy layouts (or the table is absent).
+    Return (problems, notes).
+
+    problems: reasons to STOP. A required column is missing, or an unknown
+        column is NOT NULL without a default (our INSERTs cannot fill it, so
+        continuing would break signal tracking).
+    notes: extra columns that are preserved untouched (known legacy columns
+        such as event_price, or unknown nullable / defaulted columns).
+        Our migrations only ADD columns and indexes, so these are harmless.
     """
     problems = []
+    notes = []
 
     for table, (required, additive) in SCHEMAS.items():
         if not table_exists(conn, table):
             continue
 
-        columns = table_columns(conn, table)
+        info = _column_info(conn, table)
+        columns = set(info)
+        legacy = set(LEGACY_KNOWN.get(table, {}))
         allowed = required | set(additive)
 
         missing = sorted(required - columns)
-        unknown = sorted(columns - allowed)
 
         if missing:
             problems.append(
                 f"{table}: required column(s) missing: {missing}"
             )
 
-        if unknown:
-            problems.append(
-                f"{table}: unexpected column(s) not in any known "
-                f"layout: {unknown}"
+        for name in sorted(columns - allowed):
+            row = info[name]
+            blocking = (
+                name not in legacy
+                and row["notnull"]
+                and row["dflt_value"] is None
+                and not row["pk"]
             )
 
-    return problems
+            if blocking:
+                problems.append(
+                    f"{table}: unexpected column {name!r} is NOT NULL "
+                    "without a default value; the application cannot "
+                    "fill it, so the migration was not applied"
+                )
+            elif name in legacy:
+                notes.append(
+                    f"{table}: known legacy column {name!r} preserved "
+                    "(never dropped or renamed)"
+                )
+            else:
+                notes.append(
+                    f"{table}: extra column {name!r} preserved "
+                    "(nullable or has a default, untouched)"
+                )
+
+    return problems, notes
+
+
+def inspect_schema(conn):
+    """Blocking problems only (see inspect_schema_details)."""
+    return inspect_schema_details(conn)[0]
 
 
 def current_version(conn):
@@ -552,6 +599,29 @@ def _m4_open_signal_guard(conn):
     )
 
 
+def _m5_backfill_event_price(conn):
+    """
+    Databases created by an older version have signal_events.event_price.
+    Copy it into the new `price` column where `price` is still empty.
+    Only the new column is written; event_price is never modified.
+    Idempotent: a second run finds nothing to copy.
+    """
+    columns = table_columns(conn, "signal_events")
+
+    if "event_price" not in columns or "price" not in columns:
+        return
+
+    cursor = conn.execute(
+        "UPDATE signal_events SET price = event_price "
+        "WHERE price IS NULL AND event_price IS NOT NULL"
+    )
+
+    logger.info(
+        "Migration: copied event_price into price for %s event(s)",
+        cursor.rowcount,
+    )
+
+
 MIGRATIONS = [
     (1, "baseline tables (create if not exists)", _m1_baseline),
     (2, "additive columns incl. signal_events.price/details",
@@ -559,6 +629,8 @@ MIGRATIONS = [
     (3, "indexes and signal_events uniqueness", _m3_indexes),
     (4, "one open signal per market+symbol guard",
      _m4_open_signal_guard),
+    (5, "copy legacy signal_events.event_price into price (additive)",
+     _m5_backfill_event_price),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]
@@ -579,6 +651,7 @@ def migration_status(path=None):
         "latest": LATEST_VERSION,
         "pending": [m[0] for m in MIGRATIONS],
         "problems": [],
+        "notes": [],
         "counts": {},
         "columns_to_add": {},
     }
@@ -587,7 +660,7 @@ def migration_status(path=None):
         return report
 
     with connection(path, set_wal=False) as conn:
-        report["problems"] = inspect_schema(conn)
+        report["problems"], report["notes"] = inspect_schema_details(conn)
         report["version"] = current_version(conn)
         report["pending"] = [
             m[0] for m in MIGRATIONS if m[0] > report["version"]
@@ -617,6 +690,7 @@ def migrate(path=None, backup_dir=None, backup=True):
         "fresh": not existed,
         "applied": [],
         "backup": None,
+        "notes": [],
         "counts_before": {},
         "counts_after": {},
     }
@@ -636,6 +710,7 @@ def migrate(path=None, backup_dir=None, backup=True):
             return report
 
         report["counts_before"] = status["counts"]
+        report["notes"] = status["notes"]
 
         if backup:
             report["backup"] = backup_database(

@@ -98,7 +98,8 @@ CREATE TABLE subscribers (
 """
 
 
-def build_legacy_db(path, events_sql=LEGACY_EVENTS, with_open=False):
+def build_legacy_db(path, events_sql=LEGACY_EVENTS, with_open=False,
+                    event_prices=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path))
     con.execute(LEGACY_TRACKED)
@@ -135,13 +136,21 @@ def build_legacy_db(path, events_sql=LEGACY_EVENTS, with_open=False):
         "last_candle_time, exit_time, exit_price, result, created_at, "
         "quality_score, score_breakdown) VALUES "
         "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
-    con.executemany(
-        "INSERT INTO signal_events (signal_id, event_type, event_time) "
-        "VALUES (?,?,?)",
-        [(1, "ENTRY", "2026-12-01T10:00:01+00:00"),
-         (1, "TP3", "2026-12-01T11:00:00+00:00"),
-         (2, "ENTRY", "2026-12-02T10:00:01+00:00"),
-         (2, "SL", "2026-12-02T10:30:00+00:00")])
+    events = [(1, "ENTRY", "2026-12-01T10:00:01+00:00"),
+              (1, "TP3", "2026-12-01T11:00:00+00:00"),
+              (2, "ENTRY", "2026-12-02T10:00:01+00:00"),
+              (2, "SL", "2026-12-02T10:30:00+00:00")]
+    if event_prices is None:
+        con.executemany(
+            "INSERT INTO signal_events (signal_id, event_type, event_time) "
+            "VALUES (?,?,?)", events)
+    else:
+        # Older production layout: the price lives in `event_price`.
+        con.executemany(
+            "INSERT INTO signal_events "
+            "(signal_id, event_type, event_time, event_price) "
+            "VALUES (?,?,?,?)",
+            [e + (p,) for e, p in zip(events, event_prices)])
     con.executemany("INSERT INTO subscribers VALUES (?,?)",
                     [(111, "2026-11-01 10:00:00"),
                      (222, "2026-11-02 10:00:00")])
@@ -161,3 +170,18 @@ def dump_all(path):
             f"SELECT * FROM {name} ORDER BY 1")]
     con.close()
     return out
+
+
+# The layout reported by the Railway error: signal_events carries
+# `event_price` (older name of `price`).
+EVENT_PRICE_EVENTS = """
+CREATE TABLE signal_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id INTEGER NOT NULL, event_type TEXT NOT NULL,
+    event_time TEXT NOT NULL, event_price REAL,
+    UNIQUE(signal_id, event_type)
+)
+"""
+EVENT_PRICE_NOT_NULL_EVENTS = EVENT_PRICE_EVENTS.replace(
+    "event_price REAL,", "event_price REAL NOT NULL,")
+EVENT_PRICES = [100.0, 104.0, 50.0, 51.0]

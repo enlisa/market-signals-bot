@@ -18,6 +18,20 @@ pandas version, or an earlier code version produced the historical signals in
 your database). What is certain: as supplied, the code could not produce a
 signal in the environment I tested.
 
+## Second correction: the production `signal_events` layout (found at deployment)
+
+Railway stopped the first deployment with
+`signal_events: unexpected column(s) not in any known layout: ['event_price']`.
+The schema gate worked as designed and changed nothing, but my assumption was
+wrong: I inferred the legacy table from the original code's error ("no column
+named price") and assumed it had no price column at all. Production actually
+stores the price in an older column called `event_price`, and my layout list
+did not know it.
+
+| # | Severity | Finding | Status |
+| --- | --- | --- | --- |
+| 0b | High (deployment blocker) | Known-layout list lacked the legacy column `signal_events.event_price` | **Fixed**: `event_price` is a known legacy column, preserved untouched. New `price` is added beside it and back-filled from it; new events write both. Unknown columns no longer block unless they are NOT NULL without a default. Regression tests added |
+
 ## Findings from the first audit and their status
 
 | # | Severity | Finding | Status |

@@ -323,18 +323,33 @@ def insert_event(
     if isinstance(details, (dict, list)):
         details = json.dumps(details, ensure_ascii=False)
 
-    cursor = conn.execute("""
-        INSERT OR IGNORE INTO signal_events (
-            signal_id, event_type, event_time, price, details
-        )
-        VALUES (?, ?, ?, ?, ?)
-    """, (
-        signal_id,
-        event_type,
-        time_string(event_time),
-        price,
-        details,
-    ))
+    info = {
+        row[1]: row
+        for row in conn.execute("PRAGMA table_info(signal_events)")
+    }
+    columns = ["signal_id", "event_type", "event_time", "price", "details"]
+    values = [signal_id, event_type, time_string(event_time), price, details]
+
+    # Databases created by an older version also have `event_price`.
+    # Keep it in step with `price` so older readers see the same data.
+    if "event_price" in info:
+        legacy_price = price
+
+        # row = (cid, name, type, notnull, dflt_value, pk)
+        if legacy_price is None and info["event_price"][3] \
+                and info["event_price"][4] is None:
+            # NOT NULL without default: the event has no price (rare, e.g.
+            # a timeout without a quote). 0.0 only satisfies the constraint.
+            legacy_price = 0.0
+
+        columns.append("event_price")
+        values.append(legacy_price)
+
+    cursor = conn.execute(
+        f"INSERT OR IGNORE INTO signal_events ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' * len(columns))})",
+        values,
+    )
 
     return cursor.rowcount > 0
 
