@@ -33,7 +33,7 @@ Nothing is dropped, renamed, deleted or recreated.
    python db.py --check /app/data/signals.db
    ```
 
-   Expected: `"problems": []`, `"pending": [1, 2, 3, 4]`. If `problems` is not
+   Expected: `"problems": []` (and, for your database, a `notes` entry saying the legacy column `event_price` is preserved), `"pending": [1, 2, 3, 4, 5]`. If `problems` is not
    empty, **stop** and send the output for review. Do not deploy.
    (If the new code is not on the service yet, `sqlite3 /app/data/signals.db .schema`
    gives the same information.)
@@ -71,9 +71,9 @@ Nothing is dropped, renamed, deleted or recreated.
 ## Verify after deploying
 
 * Logs contain, in this order:
-  `Backup verified: /app/data/backups/signals-pre-v4-...db`,
-  `Database migrated to v4 (applied [1, 2, 3, 4]); rows {...}`,
-  `Database ... ready (schema v4). Row counts: {...}`,
+  `Backup verified: /app/data/backups/signals-pre-v5-...db`,
+  `Database migrated to v5 (applied [1, 2, 3, 4, 5]); rows {...}`,
+  `Database ... ready (schema v5). Row counts: {...}`,
   `Administrator commands restricted to ...`.
 * The three row counts equal the counts from the pre-deploy check
   (`counts_before` equals `counts_after`).

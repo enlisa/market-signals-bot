@@ -35,7 +35,7 @@ def test_fresh_database_reaches_latest_schema(tmp_db):
     report = db.migrate(tmp_db)
 
     assert report["fresh"] is True
-    assert report["applied"] == [1, 2, 3, 4]
+    assert report["applied"] == [1, 2, 3, 4, 5]
     assert report["backup"] is None  # nothing to back up
 
     assert {"price", "details"} <= cols(tmp_db, "signal_events")
@@ -65,7 +65,7 @@ def test_legacy_migration_preserves_every_record(tmp_db):
 
     report = db.migrate(tmp_db)
 
-    assert report["applied"] == [1, 2, 3, 4]
+    assert report["applied"] == [1, 2, 3, 4, 5]
     assert "price" in cols(tmp_db, "signal_events")
     assert "details" in cols(tmp_db, "signal_events")
 
@@ -172,13 +172,15 @@ def test_legacy_variant_with_price_but_no_details(tmp_db):
 # schema differs from the expectation -> STOP, change nothing
 # ---------------------------------------------------------------
 
-def test_unknown_column_stops_migration_and_changes_nothing(tmp_db):
-    build_legacy_db(
-        tmp_db,
-        events_sql=LEGACY_EVENTS.replace(
-            "event_time TEXT NOT NULL,",
-            "event_time TEXT NOT NULL, mystery TEXT,"),
-    )
+def test_unknown_not_null_column_stops_migration_and_changes_nothing(tmp_db):
+    build_legacy_db(tmp_db)
+    con = sqlite3.connect(str(tmp_db))
+    con.execute("DROP TABLE subscribers")
+    con.execute(
+        "CREATE TABLE subscribers (chat_id INTEGER PRIMARY KEY, "
+        "created_at TEXT NOT NULL, mystery TEXT NOT NULL)")
+    con.commit()
+    con.close()
     before = sha(tmp_db)
 
     with pytest.raises(db.SchemaMismatchError) as exc:
@@ -187,6 +189,23 @@ def test_unknown_column_stops_migration_and_changes_nothing(tmp_db):
     assert "mystery" in str(exc.value)
     assert sha(tmp_db) == before
     assert not (tmp_db.parent / "backups").exists()
+
+
+def test_unknown_nullable_column_is_preserved_and_reported(tmp_db):
+    build_legacy_db(
+        tmp_db,
+        events_sql=LEGACY_EVENTS.replace(
+            "event_time TEXT NOT NULL,",
+            "event_time TEXT NOT NULL, mystery TEXT,"),
+    )
+
+    status = db.migration_status(tmp_db)
+    assert status["problems"] == []
+    assert any("mystery" in n for n in status["notes"])
+
+    db.migrate(tmp_db)
+
+    assert "mystery" in cols(tmp_db, "signal_events")
 
 
 def test_missing_required_column_stops_migration(tmp_db):
@@ -284,7 +303,7 @@ def test_check_is_read_only(tmp_db):
 
     status = db.migration_status(tmp_db)
 
-    assert status["pending"] == [1, 2, 3, 4]
+    assert status["pending"] == [1, 2, 3, 4, 5]
     assert status["problems"] == []
     assert status["columns_to_add"]["signal_events"] == ["details", "price"]
     assert sha(tmp_db) == before
@@ -299,7 +318,7 @@ def test_cli_check_and_mismatch_exit_codes(tmp_db):
         cwd=ROOT, capture_output=True, text=True)
 
     assert ok.returncode == 0
-    assert json.loads(ok.stdout)["pending"] == [1, 2, 3, 4]
+    assert json.loads(ok.stdout)["pending"] == [1, 2, 3, 4, 5]
     assert sha(tmp_db) == before
 
 

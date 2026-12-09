@@ -4,7 +4,7 @@ Compared with `market-signals-bot-main_1.zip`.
 
 | File | Status | Change |
 | --- | --- | --- |
-| `db.py` | **new** | Connections, `BEGIN IMMEDIATE` transactions, verified backup, schema inspection that stops on any difference, four additive migrations, row-count check before commit, subscribers helpers, CLI (`--check`, `--backup`, `--migrate`) |
+| `db.py` | **new** (revision 3 adds legacy-column handling and migration 5) | Connections, `BEGIN IMMEDIATE` transactions, verified backup, schema inspection that stops on any difference, four additive migrations, row-count check before commit, subscribers helpers, CLI (`--check`, `--backup`, `--migrate`) |
 | `http_client.py` | **new** | Retry, backoff with jitter, Retry-After, geo-block detection, body-level rate limit, sliding-window limiter; never logs URLs or headers |
 | `logging_utils.py` | **new** | Redacting formatter (token URLs, env secrets, auth headers, tracebacks); httpx/httpcore/telegram at WARNING |
 | `config.py` | rewritten | Single source of constants and optional settings; removed XAU/USD and unused API key; paper-only flags kept |
@@ -20,7 +20,7 @@ Compared with `market-signals-bot-main_1.zip`.
 | `README.md` | rewritten | Was empty |
 | `.gitignore` | **new** | Databases, backups, caches, backtest output, `.env` |
 | `docs/` | **new** | `AUDIT_RESULTS.md`, `TEST_REPORT.md`, `CHANGED_FILES.md`, `DEPLOYMENT.md`, `ROLLBACK.md`, `ADMIN_CHAT_IDS.md`, `EARLY_ENTRY_ARCHITECTURE.md` (design only) |
-| `tests/` | **new** | 148 tests, helpers, and a Telegram stand-in used only when the real library is absent |
+| `tests/` | **new** | 176 tests, helpers, and a Telegram stand-in used only when the real library is absent |
 | `indicators.py` | unchanged | Byte-identical |
 | `run_backtest.py` | unchanged | Byte-identical |
 
@@ -50,3 +50,21 @@ added; `data-api.binance.vision` is a free public Binance host.
 | `docs/TEST_REPORT.md`, `docs/CHANGED_FILES.md`, `README.md` | Test counts (148) and the revision explanation |
 
 Everything else is byte-identical to the previous ZIP (including `docs/EARLY_ENTRY_ARCHITECTURE.md`; the Early Entry module is not implemented).
+
+## Changes in revision 3 (production `event_price` failure)
+
+| File | Change |
+| --- | --- |
+| `db.py` | `event_price` is a known legacy column (`EVENTS_LEGACY_KNOWN`): tolerated, never required, never created on new databases, never dropped or renamed. `inspect_schema_details` returns (blocking problems, preserved-column notes). Unknown columns now block only if NOT NULL without a default (the application could not fill them); nullable or defaulted extras are preserved and reported. `--check` shows `notes`. New migration 5 copies `event_price` into the new `price` column where `price` is empty (writes only the new column; idempotent) |
+| `signal_tracker.py` | `insert_event` detects `event_price` and writes it together with `price`, so old and new readers agree. If `event_price` is NOT NULL without a default and an event has no price, it stores 0.0 to satisfy the constraint (`price` stays NULL) |
+| `tests/test_railway_event_price.py` | **new**, 27 tests for the exact failure |
+| `tests/helpers.py`, `tests/test_db_migrations.py`, `tests/test_telegram_security.py`, `tests/test_future_extensibility.py` | Fixtures for the `event_price` layout; expectations moved from v4 to v5; the "unknown column stops" tests now use NOT NULL / missing required columns, since nullable extras are tolerated by design |
+| `docs/DEPLOYMENT.md`, `docs/ROLLBACK.md`, `docs/AUDIT_RESULTS.md`, `docs/TEST_REPORT.md`, `README.md` | v5, `event_price`, results |
+
+Not changed: strategy thresholds, engines, backtest, Telegram commands, admin
+rules, the HTTP layer. Engines and backtest do not read the database.
+
+Behaviour change to be aware of: the schema gate is less strict than before
+(nullable unknown columns pass). This follows your instruction to preserve
+compatibility with the existing database; it is safe because migrations only
+add columns and indexes.

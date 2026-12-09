@@ -66,7 +66,7 @@ point.
 | `logging_utils.py` | Secret redaction, httpx log silencing |
 | `indicators.py` | EMA, RSI, ATR, volume, trend (unchanged) |
 | `backtest.py`, `run_backtest.py` | Exploratory backtest with explicit costs |
-| `tests/` | 148 tests |
+| `tests/` | 176 tests |
 | `docs/` | Audit results, test report, deployment, rollback, admin setup |
 
 ## Running the tests

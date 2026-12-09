@@ -409,7 +409,8 @@ def test_prepare_database_stops_on_schema_mismatch(
     build_legacy_db(tmp_db)
     import sqlite3
     con = sqlite3.connect(str(tmp_db))
-    con.execute("ALTER TABLE signal_events ADD COLUMN surprise TEXT")
+    con.execute("DROP TABLE subscribers")
+    con.execute("CREATE TABLE subscribers (surprise INTEGER PRIMARY KEY)")
     con.commit()
     con.close()
     before = hashlib.sha256(tmp_db.read_bytes()).hexdigest()
@@ -419,7 +420,7 @@ def test_prepare_database_stops_on_schema_mismatch(
         bot.prepare_database()
 
     assert exc.value.code == 1
-    assert "surprise" in caplog.text
+    assert "created_at" in caplog.text
     assert hashlib.sha256(tmp_db.read_bytes()).hexdigest() == before
 
 
@@ -458,7 +459,7 @@ def test_startup_command_python_main_py(tmp_path):
 
     assert r.returncode == 0, out
     assert "STUB run_polling called" in out
-    assert "Database migrated to v4" in out
+    assert "Database migrated to v5" in out
     assert "Backup verified" in out
     assert "Administrator commands restricted to 1 id(s)" in out
     assert TOKEN not in out and "td-key-123456" not in out
@@ -491,7 +492,8 @@ def test_startup_refuses_mismatched_database(tmp_path):
     build_legacy_db(db_path)
     import sqlite3
     con = sqlite3.connect(str(db_path))
-    con.execute("ALTER TABLE tracked_signals ADD COLUMN surprise TEXT")
+    con.execute("DROP TABLE subscribers")
+    con.execute("CREATE TABLE subscribers (surprise INTEGER PRIMARY KEY)")
     con.commit()
     con.close()
     before = hashlib.sha256(db_path.read_bytes()).hexdigest()
@@ -501,7 +503,7 @@ def test_startup_refuses_mismatched_database(tmp_path):
 
     assert r.returncode == 1
     assert "DATABASE MIGRATION STOPPED" in r.stderr + r.stdout
-    assert "surprise" in r.stderr + r.stdout
+    assert "created_at" in r.stderr + r.stdout
     assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before
     assert "STUB run_polling called" not in r.stdout
 

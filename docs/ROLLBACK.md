@@ -28,7 +28,7 @@ backup is `/app/data/manual-before-deploy-*.db`.
    ```
    python - <<'PY'
    import hashlib, json, sqlite3, glob
-   path = sorted(glob.glob("/app/data/backups/signals-pre-v4-*.db"))[-1]
+   path = sorted(glob.glob("/app/data/backups/signals-pre-v5-*.db"))[-1]
    meta = json.load(open(path + ".json"))
    print(path)
    print("sha256 matches:", hashlib.sha256(open(path, "rb").read()).hexdigest() == meta["sha256"])
@@ -45,7 +45,7 @@ backup is `/app/data/manual-before-deploy-*.db`.
    mv signals.db signals.db.after-migration
    [ -f signals.db-wal ] && mv signals.db-wal signals.db-wal.after-migration
    [ -f signals.db-shm ] && mv signals.db-shm signals.db-shm.after-migration
-   cp backups/signals-pre-v4-<timestamp>.db signals.db
+   cp backups/signals-pre-v5-<timestamp>.db signals.db
    ```
 
 4. Start the previous code version, confirm `/performance` counts match the
