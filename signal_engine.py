@@ -4,21 +4,23 @@ import logging
 
 import pandas as pd
 
+import config
 from market_data import get_market_data
 from indicators import calculate_indicators
 
 
 logger = logging.getLogger("MarketScope.Crypto")
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+SYMBOLS = list(config.CRYPTO_SYMBOLS)
 
-MIN_SCORE = 80
-ATR_MULTIPLIER = 1.5
+# Strategy constants live in config.py (values unchanged).
+MIN_SCORE = config.MIN_SCORE
+ATR_MULTIPLIER = config.ATR_MULTIPLIER
 
 # Risk/reward levels relative to the initial risk.
-TP1_R = 2.0
-TP2_R = 3.0
-TP3_R = 4.0
+TP1_R = config.TP1_R
+TP2_R = config.TP2_R
+TP3_R = config.TP3_R
 
 
 # =========================================================
@@ -115,7 +117,7 @@ def analyze_timeframe(symbol, interval):
     df = get_market_data(
         symbol=symbol,
         interval=interval,
-        limit=250,
+        limit=config.CRYPTO_CANDLE_LIMIT,
     )
 
     # market_data.py already removes unfinished candles.
@@ -142,17 +144,34 @@ def analyze_timeframe(symbol, interval):
 # INDICATOR VALIDATION
 # =========================================================
 
+TREND_VALUES = ("BULLISH", "BEARISH", "NEUTRAL")
+
+
 def valid_indicator_values(row, columns):
+    """
+    True when every listed column holds a usable value.
+
+    "trend" is a TEXT column (BULLISH/BEARISH/NEUTRAL). The previous
+    version coerced every column to a number, which turns "BULLISH" into
+    NaN, so any check that included "trend" always failed and the engine
+    could never produce a signal.
+    """
     for column in columns:
         if column not in row.index:
             return False
+
+        if column == "trend":
+            if row[column] not in TREND_VALUES:
+                return False
+
+            continue
 
         value = pd.to_numeric(
             row[column],
             errors="coerce",
         )
 
-        if pd.isna(value) or not pd.notna(value):
+        if pd.isna(value):
             return False
 
     return True
@@ -518,6 +537,11 @@ def analyze_symbol(symbol):
             "atr_percent": quality["atr_percent"],
             "trend_5m": direction_5m,
             "trend_15m": direction_15m,
+            # Open time of the closed 1m candle this signal is based on;
+            # used for stable duplicate identification.
+            "signal_candle_time": pd.Timestamp(
+                latest_1m["open_time"]
+            ).isoformat(),
             "time": datetime.now(
                 timezone.utc
             ).isoformat(),
