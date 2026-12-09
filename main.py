@@ -9,6 +9,7 @@ Start command (unchanged): python main.py
 
 import os
 import asyncio
+import functools
 import json
 import logging
 import threading
@@ -121,6 +122,38 @@ def is_authorized(update):
         ids.add(update.effective_user.id)
 
     return bool(ids & allowed)
+
+
+def users_authorized(update):
+    """
+    /users shows user statistics, so unlike the scan commands it is never
+    open: ADMIN_CHAT_IDS must be set and match.
+    """
+    return bool(admin_ids()) and is_authorized(update)
+
+
+def track_activity(handler):
+    """Record that a private-chat user used a command, then run it."""
+    @functools.wraps(handler)
+    async def wrapper(update, context):
+        try:
+            chat = update.effective_chat
+            user = update.effective_user
+
+            if (
+                chat is not None
+                and user is not None
+                and getattr(chat, "type", "private") == "private"
+                and chat.id > 0
+            ):
+                await asyncio.to_thread(db.record_user_activity, user.id)
+
+        except Exception:
+            logger.exception("Could not record user activity")
+
+        return await handler(update, context)
+
+    return wrapper
 
 
 _manual_scan_times = {}
@@ -983,6 +1016,36 @@ async def start_command(
     )
 
 
+async def users_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    """Admin only: aggregate user counts, no ids or personal data."""
+    if not users_authorized(update):
+        await update.message.reply_text(NOT_AUTHORIZED_TEXT)
+        return
+
+    stats = await asyncio.to_thread(db.get_user_stats)
+
+    since = stats["tracking_since"]
+    tracking = (
+        f"Activity tracking since {since} (earlier activity is unknown)."
+        if since
+        else "Activity tracking has just started: no activity data yet."
+    )
+
+    await update.message.reply_text(
+        "USER STATISTICS\n\n"
+        f"Unique users who started the bot: {stats['total']}\n"
+        f"New users, last 7 days: {stats['new_7d']}\n"
+        f"Active users, last 30 days: {stats['active_30d']}\n"
+        f"Subscribed to signal notifications: {stats['subscribed']}\n\n"
+        "Counts are unique private chats; groups and channels are "
+        "excluded. No personal data or IDs are shown.\n"
+        f"{tracking}"
+    )
+
+
 async def status_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1306,27 +1369,31 @@ def main():
         )
 
     application.add_handler(
-        CommandHandler("start", start_command)
+        CommandHandler("start", track_activity(start_command))
     )
 
     application.add_handler(
-        CommandHandler("status", status_command)
+        CommandHandler("status", track_activity(status_command))
     )
 
     application.add_handler(
-        CommandHandler("scan", scan_command)
+        CommandHandler("scan", track_activity(scan_command))
     )
 
     application.add_handler(
-        CommandHandler("scanforex", scan_forex_command)
+        CommandHandler("scanforex", track_activity(scan_forex_command))
     )
 
     application.add_handler(
-        CommandHandler("testforex", test_forex_command)
+        CommandHandler("testforex", track_activity(test_forex_command))
     )
 
     application.add_handler(
-        CommandHandler("performance", performance_command)
+        CommandHandler("performance", track_activity(performance_command))
+    )
+
+    application.add_handler(
+        CommandHandler("users", track_activity(users_command))
     )
 
     application.add_error_handler(error_handler)

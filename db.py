@@ -28,7 +28,7 @@ import os
 import sqlite3
 import sys
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger("MarketScope.DB")
@@ -866,6 +866,132 @@ def mark_subscriber_blocked(chat_id, path=None):
             "WHERE chat_id = ? AND blocked_at IS NULL",
             (int(chat_id),),
         )
+
+
+# =========================================================
+# USER STATISTICS (aggregate counts only)
+# =========================================================
+#
+# "Started" users are the private chats stored in `subscribers` by /start.
+# Activity is recorded in a small additive table created lazily with
+# CREATE TABLE IF NOT EXISTS (no schema migration; older code ignores it).
+# Group and channel chats have negative ids and are never counted.
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _parse_stamp(value):
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+
+    return parsed
+
+
+def record_user_activity(user_id, path=None, now=None):
+    """Remember that a private-chat user used the bot just now."""
+    user_id = int(user_id)
+
+    if user_id <= 0:
+        return
+
+    ensure_ready(path)
+    stamp = (now or _utc_now()).isoformat()
+
+    with transaction(path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS user_activity ("
+            "user_id INTEGER PRIMARY KEY, "
+            "first_seen_at TEXT NOT NULL, "
+            "last_seen_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO user_activity (user_id, first_seen_at, last_seen_at) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+            (user_id, stamp, stamp),
+        )
+
+
+def get_user_stats(path=None, now=None):
+    """
+    Aggregate user counts. Never returns ids or personal data.
+
+    total       unique private chats that started the bot
+    new_7d      of those, first started within 7 days
+    active_30d  of those, used a command within 30 days (tracked since
+                `tracking_since`; earlier activity is unknown)
+    subscribed  of those, not marked as having blocked the bot
+    """
+    ensure_ready(path)
+    now = now or _utc_now()
+    week = now - timedelta(days=7)
+    month = now - timedelta(days=30)
+
+    with connection(path) as conn:
+        started = conn.execute(
+            "SELECT chat_id, created_at, blocked_at FROM subscribers "
+            "WHERE chat_id > 0"
+        ).fetchall()
+
+        has_activity = conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='user_activity'"
+        ).fetchone()
+
+        activity = (
+            conn.execute(
+                "SELECT user_id, first_seen_at, last_seen_at "
+                "FROM user_activity"
+            ).fetchall()
+            if has_activity else []
+        )
+
+    started_ids = {row[0] for row in started}
+
+    new_7d = 0
+
+    for row in started:
+        created = _parse_stamp(row[1])
+
+        if created is not None and created >= week:
+            new_7d += 1
+
+    active = set()
+    first_seen = []
+
+    for user_id, first, last in activity:
+        stamp = _parse_stamp(first)
+
+        if stamp is not None:
+            first_seen.append(stamp)
+
+        last_stamp = _parse_stamp(last)
+
+        if (
+            user_id in started_ids
+            and last_stamp is not None
+            and last_stamp >= month
+        ):
+            active.add(user_id)
+
+    return {
+        "total": len(started_ids),
+        "new_7d": new_7d,
+        "active_30d": len(active),
+        "subscribed": sum(1 for row in started if row[2] is None),
+        "tracking_since": (
+            min(first_seen).date().isoformat() if first_seen else None
+        ),
+    }
 
 
 # =========================================================
