@@ -28,6 +28,7 @@ from telegram.ext import (
 
 import config
 import db
+import signal_limits
 from logging_utils import configure_logging
 
 from signal_engine import scan_market
@@ -339,7 +340,12 @@ def format_event(event, now=None):
 # =========================================================
 
 async def broadcast(application, message):
+    """
+    Send to every subscriber. Returns {"attempted": n, "sent": n} so
+    callers can tell whether anybody actually received the message.
+    """
     chat_ids = await asyncio.to_thread(get_subscribers)
+    result = {"attempted": len(chat_ids), "sent": 0}
 
     for chat_id in chat_ids:
         plain = False
@@ -372,6 +378,7 @@ async def broadcast(application, message):
 
                     raise
 
+                result["sent"] += 1
                 break
 
             except RetryAfter as exc:
@@ -400,6 +407,8 @@ async def broadcast(application, message):
                 break
 
         await asyncio.sleep(BROADCAST_DELAY_SECONDS)
+
+    return result
 
 
 # =========================================================
@@ -482,13 +491,58 @@ def register_new_signal_sync(signal, market):
 
 
 async def publish_new_signals(application, signals, market):
-
+    """
+    Publish at most the best available signals within the global rolling
+    quota. Only signals with Quality Score >= MIN_SIGNAL_QUALITY_SCORE are
+    eligible; nothing is published to fill the quota.
+    """
     if not signals:
         logger.info("No new %s signals.", market)
         return
 
-    for signal in signals:
+    try:
+        open_signals = await asyncio.to_thread(get_open_signals)
+    except Exception:
+        open_signals = []
+
+    candidates = signal_limits.select_candidates(signals, open_signals)
+
+    rejected = len(signals) - len(
+        [s for s in signals if signal_limits.is_eligible(s)]
+    )
+
+    if rejected:
+        logger.info(
+            "%s: %s signal(s) below Quality Score %s not published.",
+            market, rejected, config.MIN_SIGNAL_QUALITY_SCORE,
+        )
+
+    if not candidates:
+        logger.info("No eligible %s signals to publish.", market)
+        return
+
+    for signal in candidates:
         symbol = str(signal.get("symbol", "?")).upper()
+
+        # Take a quota slot BEFORE any quote request or registration, so
+        # concurrent scanner runs can never exceed the global limit.
+        try:
+            reservation = await asyncio.to_thread(
+                signal_limits.reserve, signal, market
+            )
+        except Exception:
+            logger.exception("Could not check the signal quota")
+            return
+
+        if reservation is None:
+            logger.info(
+                "Signal limit reached (%s per %s min, all markets); "
+                "%s %s not published.",
+                config.MAX_SIGNALS_PER_HOUR,
+                config.SIGNAL_RATE_WINDOW_MINUTES,
+                market, symbol,
+            )
+            return
 
         try:
             result = await asyncio.to_thread(
@@ -496,6 +550,7 @@ async def publish_new_signals(application, signals, market):
             )
 
         except SignalRejected as exc:
+            await asyncio.to_thread(signal_limits.release, reservation)
             logger.info(
                 "%s %s signal not registered: %s",
                 market, symbol, exc,
@@ -503,22 +558,54 @@ async def publish_new_signals(application, signals, market):
             continue
 
         except Exception:
+            await asyncio.to_thread(signal_limits.release, reservation)
             logger.exception(
                 "Could not register signal: %s", symbol
             )
             continue
 
         if result["status"] != "registered":
+            await asyncio.to_thread(signal_limits.release, reservation)
             logger.info(
                 "%s %s signal skipped: %s",
                 market, symbol, result["reason"],
             )
             continue
 
-        await broadcast(
-            application,
-            format_signal(result["prepared"], market),
+        await asyncio.to_thread(
+            signal_limits.attach, reservation, result["signal_id"]
         )
+
+        message = format_signal(result["prepared"], market)
+        delivery = await broadcast(application, message)
+
+        if (
+            isinstance(delivery, dict)
+            and delivery["attempted"]
+            and not delivery["sent"]
+        ):
+            # Nobody received it. Retry once; never re-register.
+            await asyncio.sleep(1)
+            delivery = await broadcast(application, message)
+
+        delivered = not (
+            isinstance(delivery, dict)
+            and delivery["attempted"]
+            and not delivery["sent"]
+        )
+
+        if delivered:
+            await asyncio.to_thread(signal_limits.confirm, reservation)
+        else:
+            # Delivery failed everywhere: the slot is given back. The
+            # signal stays registered (its key blocks any duplicate).
+            await asyncio.to_thread(signal_limits.release, reservation)
+            logger.error(
+                "Telegram delivery failed for %s %s (ID %s); quota slot "
+                "released, signal not re-published.",
+                market, symbol, result["signal_id"],
+            )
+            continue
 
         logger.info(
             "New %s paper entry: %s %s | ID: %s | "
