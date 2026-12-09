@@ -1,23 +1,50 @@
+"""
+MarketScope historical backtest (EXPLORATORY ONLY).
 
+Fixes versus the audited version
+  * Uses the column names indicators.py really produces (ema20, rsi14,
+    atr14). The old EMA20/RSI/ATR names made the script fail immediately.
+  * Entry rules match the live engine (strict RSI bounds).
+  * One open position per symbol and the same post-close cooldown as the
+    live tracker (the old version opened overlapping trades on every
+    qualifying candle, inflating the trade count).
+  * Explicit cost model (fees, slippage, spread) applied to every leg,
+    and the same thirds scale-out accounting as the live tracker.
+  * Results are shown net AND gross of costs, with a chronological
+    in-sample / out-of-sample split and confidence intervals.
+
+Limitations (read before trusting any number)
+  * The Quality Score (>= 80) filter is NOT simulated; this tests the
+    entry rules, stop and targets only.
+  * Cost figures are ASSUMPTIONS, not verified exchange data.
+  * A few days of one market regime is not statistical evidence of
+    profitability. The output says so and never claims otherwise.
+  * Candle high/low ordering inside a candle is unknown; the stop is
+    assumed to be hit first (conservative).
+"""
+
+import json
+import os
 import time
+from dataclasses import dataclass
+from math import sqrt
 from pathlib import Path
 
-import requests
-import pandas as pd
 import numpy as np
+import pandas as pd
 
+import config
 from indicators import calculate_indicators
+from market_data import KLINES_PATH, binance_get
 
 
 # ==========================================================
 # CONFIGURATION
 # ==========================================================
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+SYMBOLS = list(config.CRYPTO_SYMBOLS)
 
-DAYS_BACK = 7
-
-BASE_URL = "https://api.binance.com/api/v3/klines"
+DAYS_BACK = int(os.getenv("BACKTEST_DAYS", "7"))
 
 INTERVALS = {
     "1m": 60_000,
@@ -25,27 +52,40 @@ INTERVALS = {
     "15m": 900_000,
 }
 
-EMA_COLUMN = "EMA20"
-RSI_COLUMN = "RSI"
-ATR_COLUMN = "ATR"
+STOP_ATR_MULTIPLIER = config.ATR_MULTIPLIER
+TP_LEVELS = list(config.TP_MULTIPLES)
 
-STOP_ATR_MULTIPLIER = 1.5
-
-TP_LEVELS = [2.0, 3.0, 4.0]
-
-# Estimated costs. These are assumptions, not verified
-# exchange fees or actual historical execution costs.
-FEE_RATE = 0.001
+# ASSUMPTIONS, not verified exchange fees or historical execution costs.
+FEE_RATE = config.CRYPTO_FEE_RATE
 SLIPPAGE_RATE = 0.0005
+SPREAD_RATE = 0.0
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "backtest_results"
+
+
+@dataclass(frozen=True)
+class Costs:
+    """Per-side cost assumptions, as fractions of price."""
+
+    fee_rate: float = FEE_RATE
+    slippage_rate: float = SLIPPAGE_RATE
+    spread_rate: float = SPREAD_RATE
+
+    @property
+    def per_side_price_impact(self):
+        # Half the spread is paid on entry and half on exit.
+        return self.slippage_rate + self.spread_rate / 2.0
+
+
+ZERO_COSTS = Costs(0.0, 0.0, 0.0)
 
 
 # ==========================================================
 # HISTORICAL DATA
 # ==========================================================
 
-def get_historical_data(symbol, interval, days=DAYS_BACK):
+def get_historical_data(symbol, interval, days=None):
+    days = DAYS_BACK if days is None else days
 
     print(f"Downloading {symbol} {interval} data...")
 
@@ -55,42 +95,32 @@ def get_historical_data(symbol, interval, days=DAYS_BACK):
     start_time = end_time - days * 24 * 60 * 60 * 1000
 
     all_candles = []
-
     current_start = start_time
 
     while current_start < end_time:
-
-        params = {
-            "symbol": symbol,
-            "interval": interval,
-            "startTime": current_start,
-            "endTime": end_time,
-            "limit": 1000,
-        }
-
-        response = requests.get(
-            BASE_URL,
-            params=params,
-            timeout=30
+        candles = binance_get(
+            KLINES_PATH,
+            {
+                "symbol": symbol,
+                "interval": interval,
+                "startTime": current_start,
+                "endTime": end_time,
+                "limit": 1000,
+            },
+            f"backtest klines {symbol} {interval}",
         )
-
-        response.raise_for_status()
-
-        candles = response.json()
 
         if not candles:
             break
 
         all_candles.extend(candles)
 
-        last_open_time = candles[-1][0]
-        next_start = last_open_time + interval_ms
+        next_start = candles[-1][0] + interval_ms
 
         if next_start <= current_start:
             break
 
         current_start = next_start
-
         time.sleep(0.15)
 
     if not all_candles:
@@ -99,65 +129,46 @@ def get_historical_data(symbol, interval, days=DAYS_BACK):
         )
 
     columns = [
-        "open_time",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "close_time",
-        "quote_volume",
-        "trades",
-        "taker_buy_base",
-        "taker_buy_quote",
-        "ignore",
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_volume", "trades",
+        "taker_buy_base", "taker_buy_quote", "ignore",
     ]
 
-    df = pd.DataFrame(
-        all_candles,
-        columns=columns
-    )
+    df = pd.DataFrame(all_candles, columns=columns)
 
     df = df[
         ["open_time", "open", "high", "low", "close", "volume"]
     ].copy()
 
-    numeric_columns = [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-    ]
+    return finalize_candles(df, interval_ms, from_milliseconds=True)
 
-    for column in numeric_columns:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce"
+
+def finalize_candles(df, interval_ms, from_milliseconds=False):
+    """Numeric conversion, closed-candle filter, ordering, available_at."""
+    df = df.copy()
+
+    for column in ("open", "high", "low", "close", "volume"):
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+
+    if from_milliseconds:
+        df["open_time"] = pd.to_datetime(
+            df["open_time"], unit="ms", utc=True
         )
-
-    df["open_time"] = pd.to_datetime(
-        df["open_time"],
-        unit="ms",
-        utc=True
-    )
-
-    # Exclude candles that have not fully closed.
-    now = pd.Timestamp.now(tz="UTC")
+    else:
+        df["open_time"] = pd.to_datetime(df["open_time"], utc=True)
 
     df["available_at"] = (
-        df["open_time"] +
-        pd.to_timedelta(interval_ms, unit="ms")
+        df["open_time"] + pd.to_timedelta(interval_ms, unit="ms")
     )
 
-    df = df[df["available_at"] <= now]
+    now = pd.Timestamp.now(tz="UTC")
 
+    df = df[df["available_at"] <= now]
     df = df.dropna()
     df = df.drop_duplicates(subset=["open_time"])
-    df = df.sort_values("open_time")
-    df = df.reset_index(drop=True)
+    df = df.sort_values("open_time").reset_index(drop=True)
 
-    print(f"Downloaded {len(df)} closed candles.")
+    print(f"Prepared {len(df)} closed candles.")
 
     return df
 
@@ -166,90 +177,64 @@ def get_historical_data(symbol, interval, days=DAYS_BACK):
 # INDICATORS
 # ==========================================================
 
+REQUIRED_INDICATORS = ["ema20", "ema50", "ema200", "rsi14", "atr14", "trend"]
+
+
 def prepare_timeframe(df):
-
     result = calculate_indicators(df.copy())
-
-    required_columns = [
-        "EMA20",
-        "EMA50",
-        "EMA200",
-        "RSI",
-        "ATR",
-        "trend",
-    ]
 
     missing = [
         column
-        for column in required_columns
+        for column in REQUIRED_INDICATORS
         if column not in result.columns
     ]
 
     if missing:
-        raise ValueError(
-            f"Missing indicator columns: {missing}"
-        )
+        raise ValueError(f"Missing indicator columns: {missing}")
 
-    result = result.copy()
-
-    result["available_at"] = df["available_at"].values
+    if "available_at" not in result.columns:
+        raise ValueError("available_at column was lost")
 
     result = result.dropna(
-        subset=[
-            "EMA20",
-            "EMA50",
-            "EMA200",
-            "RSI",
-            "ATR",
-        ]
+        subset=["ema20", "ema50", "ema200", "rsi14", "atr14"]
     )
 
     return result.reset_index(drop=True)
 
 
 # ==========================================================
-# TIMEFRAME MERGING
+# TIMEFRAME MERGING (no look-ahead)
 # ==========================================================
 
-def prepare_backtest_data(symbol):
-
-    data_1m = get_historical_data(symbol, "1m")
-    data_5m = get_historical_data(symbol, "5m")
-    data_15m = get_historical_data(symbol, "15m")
-
-    data_1m = prepare_timeframe(data_1m)
-    data_5m = prepare_timeframe(data_5m)
-    data_15m = prepare_timeframe(data_15m)
-
-    # A 1m signal is evaluated only after its candle closes.
+def build_signal_frame(data_1m, data_5m, data_15m):
+    """
+    Attach the 5m and 15m trend that was already CLOSED at the moment
+    each 1m candle closed (merge_asof, backward).
+    """
     left = data_1m.copy()
-
     left["signal_time"] = left["available_at"]
 
-    left = left.drop(
-        columns=["available_at"]
+    right_5m = data_5m[["available_at", "trend"]].rename(
+        columns={"available_at": "available_5m", "trend": "trend_5m"}
+    )
+    right_15m = data_15m[["available_at", "trend"]].rename(
+        columns={"available_at": "available_15m", "trend": "trend_15m"}
     )
 
-    # Keep only the higher-timeframe information needed.
-    right_5m = data_5m[
-        ["available_at", "trend"]
-    ].rename(
-        columns={
-            "available_at": "available_5m",
-            "trend": "trend_5m",
-        }
-    )
+    left = left.rename(columns={"trend": "trend_1m"})
 
-    right_15m = data_15m[
-        ["available_at", "trend"]
-    ].rename(
-        columns={
-            "available_at": "available_15m",
-            "trend": "trend",
-        }
-    )
+    for frame, column in (
+        (left, "signal_time"),
+        (right_5m, "available_5m"),
+        (right_15m, "available_15m"),
+    ):
+        frame[column] = pd.to_datetime(frame[column], utc=True)
 
-    # Use only candles that had already closed at signal time.
+    # merge_asof needs identical datetime resolution on both sides.
+    unit = left["signal_time"].dtype
+    right_5m["available_5m"] = right_5m["available_5m"].astype(unit)
+    right_15m["available_15m"] = right_15m["available_15m"].astype(unit)
+
     merged = pd.merge_asof(
         left.sort_values("signal_time"),
         right_5m.sort_values("available_5m"),
@@ -266,43 +251,28 @@ def prepare_backtest_data(symbol):
         direction="backward",
     )
 
-    merged = merged.rename(
-        columns={"trend": "trend_15m"}
-    )
+    merged = merged.dropna(subset=["trend_5m", "trend_15m"])
 
-    merged = merged.dropna(
-        subset=["trend_5m", "trend_15m"]
-    )
-
-    return merged.reset_index(drop=True), data_1m
+    return merged.reset_index(drop=True)
 
 
 # ==========================================================
-# SIGNAL GENERATION
+# SIGNAL GENERATION (same rules as the live engine)
 # ==========================================================
 
 def get_signal(row):
-
     required = [
-        "close",
-        EMA_COLUMN,
-        RSI_COLUMN,
-        ATR_COLUMN,
-        "trend_5m",
-        "trend_15m",
+        "close", "ema20", "rsi14", "atr14", "trend_5m", "trend_15m",
     ]
 
     for column in required:
-        if column not in row.index:
-            return None
-
-        if pd.isna(row[column]):
+        if column not in row.index or pd.isna(row[column]):
             return None
 
     price = float(row["close"])
-    ema20 = float(row[EMA_COLUMN])
-    rsi = float(row[RSI_COLUMN])
-    atr = float(row[ATR_COLUMN])
+    ema20 = float(row["ema20"])
+    rsi = float(row["rsi14"])
+    atr = float(row["atr14"])
 
     if atr <= 0:
         return None
@@ -314,7 +284,7 @@ def get_signal(row):
         trend_5m == "BULLISH"
         and trend_15m == "BULLISH"
         and price > ema20
-        and 50 <= rsi <= 70
+        and 50 < rsi < 70
     ):
         return "LONG"
 
@@ -322,7 +292,7 @@ def get_signal(row):
         trend_5m == "BEARISH"
         and trend_15m == "BEARISH"
         and price < ema20
-        and 30 <= rsi <= 50
+        and 30 < rsi < 50
     ):
         return "SHORT"
 
@@ -333,199 +303,96 @@ def get_signal(row):
 # TRADE SIMULATION
 # ==========================================================
 
-def simulate_trade(df, signal_index, direction):
+def simulate_trade(candles, signal_index, direction, atr, costs):
+    """
+    Enter at the next 1m open, scale out in thirds at TP1/TP2/TP3, stop
+    not moved. If stop and target are touched in one candle the stop is
+    assumed to be hit first. Returns None if there is no next candle.
 
-    if signal_index + 1 >= len(df):
+    `candles` is a dict of numpy arrays: open, high, low, close.
+    """
+    n = len(candles["open"])
+    entry_index = signal_index + 1
+
+    if entry_index >= n or atr <= 0:
         return None
 
-    signal_row = df.iloc[signal_index]
+    raw_entry = float(candles["open"][entry_index])
 
-    # Entry occurs at the next 1m candle open.
-    entry_row = df.iloc[signal_index + 1]
-
-    raw_entry = float(entry_row["open"])
-    atr = float(signal_row[ATR_COLUMN])
-
-    if atr <= 0 or raw_entry <= 0:
+    if raw_entry <= 0:
         return None
 
-    if direction == "LONG":
-        entry = raw_entry * (1 + SLIPPAGE_RATE)
-        stop_loss = entry - STOP_ATR_MULTIPLIER * atr
-        risk = entry - stop_loss
+    side = 1.0 if direction == "LONG" else -1.0
+    impact = costs.per_side_price_impact
 
-        targets = [
-            entry + risk * multiplier
-            for multiplier in TP_LEVELS
-        ]
+    entry = raw_entry * (1 + side * impact)
+    risk = STOP_ATR_MULTIPLIER * atr
+    stop = entry - side * risk
+    targets = [entry + side * risk * m for m in TP_LEVELS]
 
-    else:
-        entry = raw_entry * (1 - SLIPPAGE_RATE)
-        stop_loss = entry + STOP_ATR_MULTIPLIER * atr
-        risk = stop_loss - entry
-
-        targets = [
-            entry - risk * multiplier
-            for multiplier in TP_LEVELS
-        ]
-
-    if risk <= 0:
+    if risk <= 0 or stop <= 0:
         return None
 
-    remaining_fraction = 1.0
+    legs = len(targets)
+    fraction = 1.0 / legs
+
+    def leg_r(exit_price):
+        adjusted = exit_price * (1 - side * impact)
+        gross = side * (adjusted - entry)
+        fees = costs.fee_rate * (entry + adjusted)
+
+        return (gross - fees) / risk
+
+    hits = 0
     total_r = 0.0
-    target_hits = 0
+    reason = None
+    exit_index = None
 
-    exit_price = None
-    exit_time = None
-    exit_reason = None
+    for k in range(entry_index, n):
+        high = float(candles["high"][k])
+        low = float(candles["low"][k])
 
-    # Start from the entry candle.
-    for index in range(signal_index + 1, len(df)):
+        stopped = low <= stop if side > 0 else high >= stop
 
-        candle = df.iloc[index]
-
-        high = float(candle["high"])
-        low = float(candle["low"])
-
-        # Conservative rule:
-        # If stop and target are both touched in one candle,
-        # assume the stop was hit first.
-
-        if direction == "LONG":
-
-            if low <= stop_loss:
-                exit_price = stop_loss
-                exit_time = candle["open_time"]
-                exit_reason = "STOP_LOSS"
-                break
-
-            for target_index, target in enumerate(targets):
-
-                if target_index < target_hits:
-                    continue
-
-                if high >= target:
-
-                    fraction = 1.0 / 3.0
-
-                    adjusted_exit = (
-                        target * (1 - SLIPPAGE_RATE)
-                    )
-
-                    adjusted_entry = entry
-
-                    gross_pnl = (
-                        adjusted_exit - adjusted_entry
-                    )
-
-                    fees = (
-                        adjusted_entry + adjusted_exit
-                    ) * FEE_RATE
-
-                    net_pnl = gross_pnl - fees
-
-                    total_r += (
-                        net_pnl * fraction / risk
-                    )
-
-                    remaining_fraction -= fraction
-                    target_hits += 1
-
-        else:
-
-            if high >= stop_loss:
-                exit_price = stop_loss
-                exit_time = candle["open_time"]
-                exit_reason = "STOP_LOSS"
-                break
-
-            for target_index, target in enumerate(targets):
-
-                if target_index < target_hits:
-                    continue
-
-                if low <= target:
-
-                    fraction = 1.0 / 3.0
-
-                    adjusted_exit = (
-                        target * (1 + SLIPPAGE_RATE)
-                    )
-
-                    adjusted_entry = entry
-
-                    gross_pnl = (
-                        adjusted_entry - adjusted_exit
-                    )
-
-                    fees = (
-                        adjusted_entry + adjusted_exit
-                    ) * FEE_RATE
-
-                    net_pnl = gross_pnl - fees
-
-                    total_r += (
-                        net_pnl * fraction / risk
-                    )
-
-                    remaining_fraction -= fraction
-                    target_hits += 1
-
-        if target_hits == 3:
-            exit_price = targets[2]
-            exit_time = candle["open_time"]
-            exit_reason = "ALL_TARGETS"
+        if stopped:
+            total_r += (legs - hits) * fraction * leg_r(stop)
+            reason = "STOP_AFTER_TARGETS" if hits else "STOP_LOSS"
+            exit_index = k
             break
 
-    # Close any remaining position at stop or end of data.
-    if remaining_fraction > 0:
+        while hits < legs:
+            target = targets[hits]
+            reached = high >= target if side > 0 else low <= target
 
-        if exit_price is None:
+            if not reached:
+                break
 
-            last_candle = df.iloc[-1]
+            total_r += fraction * leg_r(target)
+            hits += 1
 
-            exit_price = float(last_candle["close"])
-            exit_time = last_candle["open_time"]
-            exit_reason = "END_OF_DATA"
+        if hits == legs:
+            reason = "ALL_TARGETS"
+            exit_index = k
+            break
 
-        if direction == "LONG":
-
-            adjusted_exit = (
-                exit_price * (1 - SLIPPAGE_RATE)
-            )
-
-            gross_pnl = adjusted_exit - entry
-
-        else:
-
-            adjusted_exit = (
-                exit_price * (1 + SLIPPAGE_RATE)
-            )
-
-            gross_pnl = entry - adjusted_exit
-
-        fees = (
-            entry + adjusted_exit
-        ) * FEE_RATE
-
-        net_pnl = gross_pnl - fees
-
+    if reason is None:
         total_r += (
-            net_pnl * remaining_fraction / risk
+            (legs - hits) * fraction * leg_r(float(candles["close"][-1]))
         )
+        reason = "END_OF_DATA"
+        exit_index = n - 1
 
     return {
         "direction": direction,
-        "entry_time": entry_row["open_time"],
-        "exit_time": exit_time,
+        "entry_index": entry_index,
+        "exit_index": exit_index,
         "entry": entry,
-        "stop_loss": stop_loss,
+        "stop_loss": stop,
         "tp1": targets[0],
         "tp2": targets[1],
         "tp3": targets[2],
-        "targets_hit": target_hits,
-        "exit_reason": exit_reason,
+        "targets_hit": hits,
+        "exit_reason": reason,
         "result_r": total_r,
     }
 
@@ -534,83 +401,147 @@ def simulate_trade(df, signal_index, direction):
 # BACKTEST ENGINE
 # ==========================================================
 
-def run_symbol_backtest(symbol):
+def run_backtest_on_frames(
+    data_1m,
+    data_5m,
+    data_15m,
+    costs=None,
+    symbol="TEST",
+    cooldown_minutes=None,
+):
+    """
+    Pure function (no network). The three inputs are raw OHLCV frames with
+    open_time and available_at columns. Returns a list of trade dicts,
+    each with net (result_r) and gross (result_r_gross) results.
+    """
+    costs = Costs() if costs is None else costs
 
-    print("\n" + "=" * 50)
-    print(f"BACKTEST: {symbol}")
-    print("=" * 50)
+    cooldown = (
+        config.COOLDOWN_MINUTES["CRYPTO"]
+        if cooldown_minutes is None
+        else cooldown_minutes
+    )
 
-    signals, candles = prepare_backtest_data(symbol)
+    p1 = prepare_timeframe(data_1m)
+    p5 = prepare_timeframe(data_5m)
+    p15 = prepare_timeframe(data_15m)
+
+    signals = build_signal_frame(p1, p5, p15)
+
+    candles = {
+        name: p1[name].to_numpy(dtype=float)
+        for name in ("open", "high", "low", "close")
+    }
+    open_times = p1["open_time"].reset_index(drop=True)
+
+    index_by_available = {
+        t: i for i, t in enumerate(p1["available_at"])
+    }
 
     trades = []
+    blocked_until = -1
 
-    # Start after sufficient indicator warm-up.
-    start_index = 200
+    for _, row in signals.iterrows():
+        candle_index = index_by_available.get(row["signal_time"])
 
-    for index in range(start_index, len(signals)):
-
-        row = signals.iloc[index]
+        if candle_index is None or candle_index <= blocked_until:
+            continue
 
         direction = get_signal(row)
 
         if direction is None:
             continue
 
-        # Match the signal candle to the 1m candle data.
-        signal_time = row["signal_time"]
+        atr = float(row["atr14"])
 
-        matching = candles.index[
-            candles["available_at"] == signal_time
-        ]
+        net = simulate_trade(candles, candle_index, direction, atr, costs)
 
-        if len(matching) == 0:
+        if net is None:
             continue
 
-        candle_index = int(matching[0])
-
-        trade = simulate_trade(
-            candles,
-            candle_index,
-            direction
+        gross = simulate_trade(
+            candles, candle_index, direction, atr, ZERO_COSTS
         )
 
-        if trade is not None:
+        net["result_r_gross"] = (
+            gross["result_r"] if gross is not None else float("nan")
+        )
+        net["symbol"] = symbol
+        net["entry_time"] = open_times.iloc[net["entry_index"]]
+        net["exit_time"] = open_times.iloc[net["exit_index"]]
 
-            trade["symbol"] = symbol
+        trades.append(net)
 
-            trades.append(trade)
+        # One position per symbol, then the live cooldown.
+        blocked_until = net["exit_index"] + max(0, cooldown)
 
     return trades
+
+
+def run_symbol_backtest(symbol, costs=None):
+    print("\n" + "=" * 50)
+    print(f"BACKTEST: {symbol}")
+    print("=" * 50)
+
+    data_1m = get_historical_data(symbol, "1m")
+    data_5m = get_historical_data(symbol, "5m")
+    data_15m = get_historical_data(symbol, "15m")
+
+    return run_backtest_on_frames(
+        data_1m, data_5m, data_15m, costs=costs, symbol=symbol
+    )
 
 
 # ==========================================================
 # PERFORMANCE METRICS
 # ==========================================================
 
-def calculate_metrics(trades):
+def _wilson(successes, total, z=1.96):
+    if total <= 0:
+        return None
+
+    p = successes / total
+    denominator = 1 + z * z / total
+    centre = (p + z * z / (2 * total)) / denominator
+    margin = (
+        z * sqrt(p * (1 - p) / total + z * z / (4 * total * total))
+        / denominator
+    )
+
+    return (
+        round(max(0.0, centre - margin) * 100, 2),
+        round(min(1.0, centre + margin) * 100, 2),
+    )
+
+
+def calculate_metrics(trades, key="result_r"):
+    empty = {
+        "total_trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "win_rate": 0.0,
+        "win_rate_ci95": None,
+        "total_r": 0.0,
+        "average_r": 0.0,
+        "average_r_ci95": None,
+        "profit_factor": 0.0,
+        "max_drawdown_r": 0.0,
+    }
 
     if not trades:
-        return {
-            "total_trades": 0,
-            "wins": 0,
-            "losses": 0,
-            "win_rate": 0.0,
-            "total_r": 0.0,
-            "profit_factor": 0.0,
-            "max_drawdown_r": 0.0,
-            "average_r": 0.0,
-        }
+        return empty
 
-    results = np.array(
-        [trade["result_r"] for trade in trades],
-        dtype=float
-    )
+    results = np.array([t[key] for t in trades], dtype=float)
+    results = results[~np.isnan(results)]
+
+    if len(results) == 0:
+        return empty
 
     wins = results[results > 0]
     losses = results[results < 0]
 
-    gross_profit = wins.sum()
-    gross_loss = abs(losses.sum())
+    gross_profit = float(wins.sum())
+    gross_loss = float(abs(losses.sum()))
 
     if gross_loss > 0:
         profit_factor = gross_profit / gross_loss
@@ -620,30 +551,82 @@ def calculate_metrics(trades):
         profit_factor = 0.0
 
     equity = np.cumsum(results)
+    peak = np.maximum.accumulate(np.concatenate(([0.0], equity)))[1:]
+    max_drawdown = float((peak - equity).max())
 
-    # Drawdown measured in cumulative R, not account percentage.
-    running_peak = np.maximum.accumulate(
-        np.concatenate(([0.0], equity))
-    )[1:]
+    n = len(results)
+    mean = float(results.mean())
 
-    drawdown = running_peak - equity
+    mean_ci = None
 
-    max_drawdown_r = (
-        float(drawdown.max())
-        if len(drawdown)
-        else 0.0
-    )
+    if n >= 2:
+        sem = float(results.std(ddof=1)) / sqrt(n)
+        mean_ci = (
+            round(mean - 1.96 * sem, 3),
+            round(mean + 1.96 * sem, 3),
+        )
 
     return {
-        "total_trades": len(results),
-        "wins": len(wins),
-        "losses": len(losses),
-        "win_rate": len(wins) / len(results) * 100,
+        "total_trades": n,
+        "wins": int(len(wins)),
+        "losses": int(len(losses)),
+        "win_rate": float(len(wins) / n * 100),
+        "win_rate_ci95": _wilson(len(wins), n),
         "total_r": float(results.sum()),
+        "average_r": mean,
+        "average_r_ci95": mean_ci,
         "profit_factor": float(profit_factor),
-        "max_drawdown_r": max_drawdown_r,
-        "average_r": float(results.mean()),
+        "max_drawdown_r": max_drawdown,
     }
+
+
+def split_trades(trades, in_sample_fraction=0.7):
+    """Chronological split. Nothing is tuned on the later part."""
+    ordered = sorted(trades, key=lambda t: t["entry_time"])
+    cut = int(len(ordered) * in_sample_fraction)
+
+    return ordered[:cut], ordered[cut:]
+
+
+def evidence_statement(net_metrics):
+    """Plain-language verdict. Never claims profitability."""
+    n = net_metrics["total_trades"]
+
+    if n < config.MIN_SAMPLE_SIZE:
+        return (
+            f"INSUFFICIENT DATA: {n} trades (need at least "
+            f"{config.MIN_SAMPLE_SIZE}). No conclusion can be drawn."
+        )
+
+    ci = net_metrics["average_r_ci95"]
+
+    if ci is None or ci[1] <= 0:
+        return (
+            "No evidence of an edge after assumed costs "
+            f"(95% CI of average R: {ci})."
+        )
+
+    if ci[0] <= 0 < ci[1]:
+        return (
+            "INCONCLUSIVE: the 95% CI of average R after assumed costs "
+            f"includes zero ({ci})."
+        )
+
+    return (
+        "The average R after ASSUMED costs is above zero in this sample "
+        f"(95% CI {ci}). This is NOT proof of profitability: the sample "
+        "is short, from one market regime, uses assumed costs, was not "
+        "tested out-of-sample across regimes, and excludes the Quality "
+        "Score filter."
+    )
+
+
+def _print_metrics(title, metrics):
+    print(f"\n{title}")
+    print("-" * 40)
+
+    for key, value in metrics.items():
+        print(f"{key}: {value}")
 
 
 # ==========================================================
@@ -651,70 +634,75 @@ def calculate_metrics(trades):
 # ==========================================================
 
 def main():
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    OUTPUT_DIR.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
+    costs = Costs()
     all_trades = []
 
-    print("\nPRIVATE MARKET SIGNALS")
-    print("HISTORICAL BACKTEST")
+    print("\nMARKETSCOPE HISTORICAL BACKTEST (EXPLORATORY)")
     print(f"Period: {DAYS_BACK} days")
     print(f"Symbols: {', '.join(SYMBOLS)}")
+    print(
+        "Assumed costs per side: "
+        f"fee {costs.fee_rate:.4%}, slippage {costs.slippage_rate:.4%}, "
+        f"spread {costs.spread_rate:.4%} (assumptions, not verified)"
+    )
 
     for symbol in SYMBOLS:
-
         try:
-
-            trades = run_symbol_backtest(symbol)
-
+            trades = run_symbol_backtest(symbol, costs)
             all_trades.extend(trades)
 
-            metrics = calculate_metrics(trades)
-
-            print("\nRESULTS:", symbol)
-            print("-" * 40)
-
-            for key, value in metrics.items():
-                print(f"{key}: {value}")
-
-        except Exception as error:
-
-            print(
-                f"\nERROR while testing {symbol}: {error}"
+            _print_metrics(
+                f"{symbol} NET of costs", calculate_metrics(trades)
             )
 
+        except Exception as error:
+            print(f"\nERROR while testing {symbol}: {error}")
+
     print("\n" + "=" * 50)
-    print("OVERALL BACKTEST RESULTS")
+    print("OVERALL")
     print("=" * 50)
 
-    overall = calculate_metrics(all_trades)
+    _print_metrics("ALL NET of assumed costs", calculate_metrics(all_trades))
+    _print_metrics(
+        "ALL GROSS (no costs)",
+        calculate_metrics(all_trades, key="result_r_gross"),
+    )
 
-    for key, value in overall.items():
-        print(f"{key}: {value}")
+    in_sample, out_sample = split_trades(all_trades)
+
+    _print_metrics("FIRST 70% (in-sample) NET", calculate_metrics(in_sample))
+    _print_metrics("LAST 30% (out-of-sample) NET", calculate_metrics(out_sample))
+
+    verdict = evidence_statement(calculate_metrics(all_trades))
+
+    print("\nSTATISTICAL READING\n" + verdict)
 
     if all_trades:
+        frame = pd.DataFrame(all_trades)
+        frame.to_csv(OUTPUT_DIR / "backtest_trades.csv", index=False)
 
-        trades_df = pd.DataFrame(all_trades)
+        summary = {
+            "days": DAYS_BACK,
+            "costs": costs.__dict__,
+            "net": calculate_metrics(all_trades),
+            "gross": calculate_metrics(all_trades, key="result_r_gross"),
+            "in_sample_net": calculate_metrics(in_sample),
+            "out_of_sample_net": calculate_metrics(out_sample),
+            "statement": verdict,
+        }
 
-        output_file = OUTPUT_DIR / "backtest_trades.csv"
-
-        trades_df.to_csv(
-            output_file,
-            index=False
+        (OUTPUT_DIR / "backtest_summary.json").write_text(
+            json.dumps(summary, indent=2, default=str)
         )
 
-        print(
-            f"\nTrade history saved to: {output_file}"
-        )
+        print(f"\nSaved to {OUTPUT_DIR}")
 
     else:
-
         print("\nNo trades were generated.")
 
-    print("\nBacktest completed.")
+    print("\nBacktest completed. Exploratory only; not investment advice.")
 
 
 if __name__ == "__main__":

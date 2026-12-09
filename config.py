@@ -1,32 +1,204 @@
+"""
+MarketScope central configuration.
+
+Single source of truth for symbols, strategy constants and optional
+runtime settings. Every environment variable that already existed
+(TELEGRAM_BOT_TOKEN, TWELVE_DATA_API_KEY, DATABASE_PATH) keeps its name.
+All new variables are OPTIONAL and have safe defaults.
+
+The bot is PAPER TRADING ONLY. There is no order-execution code.
+"""
 
 import os
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 
-CRYPTO_SYMBOLS = [
-    "BTCUSDT",
-    "ETHUSDT",
-    "SOLUSDT",
-]
+def _env_str(name, default=""):
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
 
+
+def _env_float(name, default):
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+def _env_int(name, default):
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def _env_bool(name, default):
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_id_set(name):
+    ids = set()
+    for part in os.getenv(name, "").replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ids.add(int(part))
+        except ValueError:
+            continue
+    return frozenset(ids)
+
+
+# ---------------------------------------------------------
+# SAFETY: THE BOT IS PAPER TRADING ONLY
+# ---------------------------------------------------------
+
+AUTOMATIC_TRADING = False
+PAPER_TRADING = True
+
+# ---------------------------------------------------------
+# MARKETS
+# ---------------------------------------------------------
+
+CRYPTO_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
+# XAU/USD was listed in the previous config.py but was never enabled
+# anywhere else (/status says "Gold: Not enabled"), so it is removed.
 FOREX_SYMBOLS = [
     "EUR/USD",
     "GBP/USD",
     "EUR/GBP",
     "USD/CHF",
     "EUR/CHF",
-    "XAU/USD",
 ]
 
-TIMEFRAMES = ["1m", "5m", "15m"]
+# ---------------------------------------------------------
+# STRATEGY CONSTANTS (unchanged from the audited version)
+# ---------------------------------------------------------
 
-EMA_PERIODS = [20, 50, 200]
-
+MIN_SCORE = 80
+ATR_MULTIPLIER = 1.5
 RSI_PERIOD = 14
 ATR_PERIOD = 14
+EMA_PERIODS = [20, 50, 200]
 
-AUTOMATIC_TRADING = False
-PAPER_TRADING = True
+TP1_R = 2.0
+TP2_R = 3.0
+TP3_R = 4.0
+TP_MULTIPLES = (TP1_R, TP2_R, TP3_R)
+
+# Realized-R model: the paper position is scaled out in equal thirds at
+# TP1, TP2 and TP3. The stop is NOT moved after a target is hit.
+TP_LEG_COUNT = 3
 
 MIN_RISK_REWARD = 2.0
+
+# Candles requested per timeframe for crypto. 1000 is the Binance maximum
+# per call and lets EMA 200 settle (250 candles left it seed-dominated).
+CRYPTO_CANDLE_LIMIT = 1000
+
+# ---------------------------------------------------------
+# TELEGRAM / SECURITY
+# ---------------------------------------------------------
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY")
+
+# Optional. Comma-separated Telegram chat/user ids allowed to run
+# /scan, /scanforex and /testforex. Unset = commands stay open (the
+# previous behaviour) and a warning is logged at startup.
+ADMIN_CHAT_IDS = _env_id_set("ADMIN_CHAT_IDS")
+
+# Minimum seconds between manual scans per market (protects API quota).
+MANUAL_SCAN_COOLDOWN_SECONDS = _env_int("MANUAL_SCAN_COOLDOWN_SECONDS", 60)
+
+# ---------------------------------------------------------
+# DATABASE
+# ---------------------------------------------------------
+
+DEFAULT_DATABASE_PATH = "signals.db"
+
+# Run additive migrations automatically at startup (after a verified
+# backup). Set to "false" to refuse to start when migrations are pending.
+DB_AUTO_MIGRATE = _env_bool("DB_AUTO_MIGRATE", True)
+
+# ---------------------------------------------------------
+# SIGNAL LIFECYCLE
+# ---------------------------------------------------------
+
+ENTRY_VALIDITY_MINUTES = {"CRYPTO": 15, "FOREX": 15}
+
+# No new signal for the same market+symbol for this long after the
+# previous one closed, expired or timed out. 0 disables the cooldown.
+COOLDOWN_MINUTES = {
+    "CRYPTO": _env_int("COOLDOWN_MINUTES_CRYPTO", 30),
+    "FOREX": _env_int("COOLDOWN_MINUTES_FOREX", 30),
+}
+
+# An ACTIVE paper signal that has not hit stop or TP3 after this long is
+# closed as TIMEOUT (marked at the last closed candle).
+MAX_HOLD_MINUTES = {
+    "CRYPTO": _env_int("MAX_HOLD_MINUTES_CRYPTO", 720),
+    "FOREX": _env_int("MAX_HOLD_MINUTES_FOREX", 720),
+}
+
+# Alerts for candles older than this are flagged as delayed.
+LATE_ALERT_MINUTES = {"CRYPTO": 10, "FOREX": 45}
+
+# ---------------------------------------------------------
+# COSTS (ASSUMPTIONS, NOT VERIFIED EXCHANGE DATA)
+# ---------------------------------------------------------
+
+# Binance spot taker fee is commonly quoted at 0.1% per side. This is an
+# assumption used only for estimates; override with the env variable if
+# your fee tier differs.
+CRYPTO_FEE_RATE = _env_float("CRYPTO_FEE_RATE", 0.001)
+
+# Optional hard cost filter: reject a crypto signal when
+# (spread + round-trip fees) / risk_distance exceeds this value.
+# None = disabled (default). It is not enabled by default because it
+# would change the number of signals without statistical evidence.
+_max_cost = _env_float("MAX_COST_TO_RISK", 0.0)
+MAX_COST_TO_RISK = _max_cost if _max_cost > 0 else None
+
+# Forex spread is not available from the paper feed. No value is invented:
+# net-of-cost forex figures are reported as "not modelled".
+FOREX_SPREAD_PIPS = None
+
+# ---------------------------------------------------------
+# STATISTICS
+# ---------------------------------------------------------
+
+# Below this many decided trades a win rate is shown as not meaningful.
+MIN_SAMPLE_SIZE = 30
+
+# ---------------------------------------------------------
+# NETWORK
+# ---------------------------------------------------------
+
+BINANCE_PRIMARY_URL = _env_str(
+    "BINANCE_PRIMARY_URL", "https://api.binance.com"
+)
+BINANCE_FALLBACK_URL = _env_str(
+    "BINANCE_FALLBACK_URL", "https://data-api.binance.vision"
+)
+
+TWELVE_DATA_URL = "https://api.twelvedata.com/time_series"
+
+# Twelve Data free plan: 8 requests/minute (as far as known; confirm on
+# your plan page). Override with TWELVE_DATA_MAX_PER_MINUTE.
+TWELVE_DATA_MAX_PER_MINUTE = _env_int("TWELVE_DATA_MAX_PER_MINUTE", 8)
+
+HTTP_MAX_ATTEMPTS = _env_int("HTTP_MAX_ATTEMPTS", 4)
+HTTP_BASE_DELAY = _env_float("HTTP_BASE_DELAY", 1.0)
+HTTP_MAX_DELAY = _env_float("HTTP_MAX_DELAY", 30.0)

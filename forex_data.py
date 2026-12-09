@@ -1,23 +1,26 @@
 
 import os
 import logging
-import requests
 import pandas as pd
 
 from datetime import datetime, timezone
 
+import config
+from http_client import ApiError, RateLimiter, request_json
 
-API_URL = "https://api.twelvedata.com/time_series"
+
+API_URL = config.TWELVE_DATA_URL
 
 logger = logging.getLogger("MarketScope.ForexData")
 
-FOREX_SYMBOLS = [
-    "EUR/USD",
-    "GBP/USD",
-    "EUR/GBP",
-    "USD/CHF",
-    "EUR/CHF",
-]
+FOREX_SYMBOLS = list(config.FOREX_SYMBOLS)
+
+# Client-side limiter so a scan of several pairs never exceeds the plan's
+# per-minute allowance. Shared by scans, monitoring and /testforex.
+_limiter = RateLimiter(config.TWELVE_DATA_MAX_PER_MINUTE, 60.0)
+
+# Requests made today (UTC), logged so credit usage is visible.
+_usage = {"day": None, "count": 0}
 
 MAX_OUTPUTSIZE = 5000
 REQUEST_TIMEOUT = 30
@@ -145,6 +148,37 @@ def validate_ohlc(df, symbol):
 
 
 # =========================================================
+# REQUEST ACCOUNTING AND RATE LIMITS
+# =========================================================
+
+def _count_request():
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    if _usage["day"] != today:
+        _usage["day"] = today
+        _usage["count"] = 0
+
+    _usage["count"] += 1
+
+    logger.info(
+        "Twelve Data requests today (UTC): %s", _usage["count"]
+    )
+
+
+def _before_attempt():
+    _limiter.acquire()
+    _count_request()
+
+
+def _is_rate_limited(payload):
+    return (
+        isinstance(payload, dict)
+        and payload.get("status") == "error"
+        and str(payload.get("code")) == "429"
+    )
+
+
+# =========================================================
 # FETCH FOREX DATA
 # =========================================================
 
@@ -198,41 +232,24 @@ def get_forex_data(
     }
 
     try:
-        response = requests.get(
+        payload = request_json(
             API_URL,
             params=params,
             headers=headers,
             timeout=REQUEST_TIMEOUT,
+            max_attempts=config.HTTP_MAX_ATTEMPTS,
+            base_delay=max(config.HTTP_BASE_DELAY, 2.0),
+            max_delay=config.HTTP_MAX_DELAY,
+            label=f"Twelve Data {symbol}",
+            body_check=_is_rate_limited,
+            before_attempt=_before_attempt,
         )
 
-    except requests.RequestException:
-        logger.exception(
-            "Network error requesting Forex data for %s",
-            symbol,
-        )
+    except ApiError as exc:
+        logger.error("Twelve Data request failed: %s", exc)
 
         raise RuntimeError(
-            f"Could not connect to Twelve Data for {symbol}"
-        ) from None
-
-    if response.status_code != 200:
-        logger.error(
-            "Twelve Data HTTP error for %s: status %s",
-            symbol,
-            response.status_code,
-        )
-
-        raise RuntimeError(
-            f"Twelve Data returned HTTP "
-            f"{response.status_code} for {symbol}"
-        )
-
-    try:
-        payload = response.json()
-
-    except ValueError:
-        raise ValueError(
-            f"Invalid JSON response from Twelve Data for {symbol}"
+            f"Could not retrieve Twelve Data for {symbol}: {exc}"
         ) from None
 
     if not isinstance(payload, dict):
@@ -321,6 +338,10 @@ def get_forex_data(
 # RESAMPLE FOREX DATA
 # =========================================================
 
+class InsufficientDataError(ValueError):
+    """Not enough complete candles to build a timeframe (expected, not a bug)."""
+
+
 def resample_forex_data(df, timeframe):
     timeframe_minutes = {
         "5min": 5,
@@ -376,7 +397,7 @@ def resample_forex_data(df, timeframe):
             )
 
     if not complete_buckets:
-        raise ValueError(
+        raise InsufficientDataError(
             f"No complete {timeframe} Forex candles available"
         )
 
@@ -420,7 +441,7 @@ def resample_forex_data(df, timeframe):
     )
 
     if result.empty:
-        raise ValueError(
+        raise InsufficientDataError(
             f"No complete {timeframe} Forex candles available"
         )
 

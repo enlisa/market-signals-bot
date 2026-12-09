@@ -3,8 +3,10 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
+import config
 from forex_data import (
     FOREX_SYMBOLS,
+    InsufficientDataError,
     get_forex_data,
     resample_forex_data,
 )
@@ -14,13 +16,14 @@ from indicators import calculate_indicators
 
 logger = logging.getLogger("MarketScope.Forex")
 
-MIN_SCORE = 80
-ATR_MULTIPLIER = 1.5
+# Strategy constants live in config.py (values unchanged).
+MIN_SCORE = config.MIN_SCORE
+ATR_MULTIPLIER = config.ATR_MULTIPLIER
 
 # Risk/reward levels relative to initial risk.
-TP1_R = 2.0
-TP2_R = 3.0
-TP3_R = 4.0
+TP1_R = config.TP1_R
+TP2_R = config.TP2_R
+TP3_R = config.TP3_R
 
 MIN_CANDLES = 200
 
@@ -300,10 +303,27 @@ def analyze_dataframe(df):
 # INDICATOR VALIDATION
 # =========================================================
 
+TREND_VALUES = ("BULLISH", "BEARISH", "NEUTRAL")
+
+
 def valid_indicator_values(row, columns):
+    """
+    True when every listed column holds a usable value.
+
+    "trend" is a TEXT column (BULLISH/BEARISH/NEUTRAL). The previous
+    version coerced every column to a number, which turns "BULLISH" into
+    NaN, so any check that included "trend" always failed and the engine
+    could never produce a signal.
+    """
     for column in columns:
         if column not in row.index:
             return False
+
+        if column == "trend":
+            if row[column] not in TREND_VALUES:
+                return False
+
+            continue
 
         value = pd.to_numeric(
             row[column],
@@ -581,13 +601,16 @@ def analyze_forex_symbol(symbol):
             or len(data_5m) < MIN_CANDLES
             or len(data_15m) < MIN_CANDLES
         ):
-            logger.info(
+            # Missing 1m candles break higher-timeframe buckets. Make the
+            # reason visible instead of silently producing no signal.
+            logger.warning(
                 "%s: insufficient complete candles "
-                "(1m=%s, 5m=%s, 15m=%s)",
+                "(1m=%s, 5m=%s, 15m=%s); need %s each",
                 symbol,
                 len(data_1m),
                 len(data_5m),
                 len(data_15m),
+                MIN_CANDLES,
             )
             return None
 
@@ -753,12 +776,23 @@ def analyze_forex_symbol(symbol):
             "trend_5m": trend_5m,
             "trend_15m": trend_15m,
             "entry_candle_open_time": entry_candle_open_time,
+            "signal_candle_time": entry_candle_open_time,
             "entry_time": entry_time,
             "time": datetime.now(
                 timezone.utc
             ).isoformat(),
             "status": "PAPER_ONLY",
         }
+
+    except InsufficientDataError as exc:
+        # Gaps in the 1m data leave no complete higher-timeframe candle.
+        # Expected condition, not a failure: warn without a traceback.
+        logger.warning(
+            "%s: insufficient complete candles (%s)",
+            symbol,
+            exc,
+        )
+        return None
 
     except Exception:
         logger.exception(
