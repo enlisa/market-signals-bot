@@ -89,3 +89,5 @@ Run it yourself: `for k in $(seq 0 14); do TEST_CLOCK_SHIFT_MIN=$k python -m pyt
 | Railway deployment and its start command | Not allowed, and no Railway config in the repository | Entry point verified as `python main.py` via subprocess; the real Railway command must be read from the service |
 | Load and long-run behaviour (days of running, large database) | Not feasible here | Unknown |
 | Real signal frequency | Needs live data | Unknown. See the note in `AUDIT_RESULTS.md` |
+
+## Reliability upgrade: 276 passed, 0 failed

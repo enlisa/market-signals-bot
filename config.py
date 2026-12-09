@@ -136,7 +136,28 @@ DB_AUTO_MIGRATE = _env_bool("DB_AUTO_MIGRATE", True)
 # SIGNAL LIFECYCLE
 # ---------------------------------------------------------
 
-ENTRY_VALIDITY_MINUTES = {"CRYPTO": 15, "FOREX": 15}
+# How new paper signals are filled.
+#   PENDING   (default) the signal is published as PENDING_ENTRY and becomes
+#             ACTIVE only when a later closed candle shows the entry level
+#             was reached before the expiry deadline. No position, and
+#             therefore no TP/SL/loss, exists before that.
+#   IMMEDIATE previous behaviour (position opened at publication). Kept only
+#             as an emergency switch.
+ENTRY_MODEL = os.getenv("ENTRY_MODEL", "PENDING").strip().upper()
+
+if ENTRY_MODEL not in ("PENDING", "IMMEDIATE"):
+    ENTRY_MODEL = "PENDING"
+
+# How long a published signal may wait for its entry, counted from the
+# publication time. PROVISIONAL values, see docs/ENTRY_EXPIRY.md.
+ENTRY_VALIDITY_MINUTES = {
+    "CRYPTO": _env_int("ENTRY_VALIDITY_MINUTES_CRYPTO", 15),
+    "FOREX": _env_int("ENTRY_VALIDITY_MINUTES_FOREX", 30),
+}
+
+# If candle data for the validity window is still incomplete this long
+# after the deadline, the signal is expired anyway (reason recorded).
+EXPIRY_DATA_GRACE_MINUTES = {"CRYPTO": 10, "FOREX": 45}
 
 # No new signal for the same market+symbol for this long after the
 # previous one closed, expired or timed out. 0 disables the cooldown.
