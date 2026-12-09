@@ -99,7 +99,7 @@ def test_signal_active_message(market, bot):
     text = bot.format_signal(sig, market)
 
     assert BADGE[market] in text and "MARKETSCOPE" in text
-    assert "🔵 📡 SIGNAL PUBLISHED — ENTRY ACTIVE" in text
+    assert "📡 🔵 SIGNAL PUBLISHED — ENTRY ACTIVE" in text
     assert "PAPER ONLY" in text and "No automatic trading" in text
     assert "Risk/Reward to TP3: 1:4" in text
     for key in ("entry", "stop_loss", "tp1", "tp2", "tp3"):
@@ -136,7 +136,7 @@ def test_tp1_is_partial_not_a_win(market):
     text = msg(events[0])
 
     assert [e["type"] for e in events] == ["TP1"]
-    assert "🟢 🎯 TP1 REACHED" in text and BADGE[market] in text
+    assert "🎯 🟢 TP1 REACHED" in text and BADGE[market] in text
     assert "Not a full win" in text and "still open" in text
     assert "FULL WIN" not in text and "LOSS" not in text
     assert "💰" not in text                      # no final result yet
@@ -192,7 +192,7 @@ def test_stop_loss_is_loss_only_when_confirmed_and_negative(market):
     text = msg(events[0])
 
     assert [e["type"] for e in events] == ["STOP_LOSS"]
-    assert "🔴 🛑 STOP LOSS — LOSS" in text
+    assert "🛑 🔴 STOP LOSS — LOSS" in text
     assert "💰 RESULT: -1.00R" in text and "PROFIT" not in text
     assert "WIN" not in text and BADGE[market] in text
 
@@ -210,7 +210,7 @@ def test_break_even_is_reported_separately(market):
     text = msg(events[-1])
 
     assert [e["type"] for e in events] == ["TP1", "STOP_LOSS"]
-    assert "🟡 🤝 BREAK EVEN" in text
+    assert "🤝 🟡 BREAK EVEN" in text
     assert "💰 RESULT: +0.00R" in text
     assert "LOSS" not in text and "FULL WIN" not in text
 
@@ -253,7 +253,7 @@ def test_timeout_and_expired_are_neither_win_nor_loss():
 
     assert "MAXIMUM HOLDING TIME" in timeout and "WIN" not in timeout
     assert "LOSS" not in timeout and "Neither a win nor a stop-out" in timeout
-    assert "⚪ ⏳ ENTRY NOT FILLED / EXPIRED" in expired
+    assert "⏰ ⚪ ENTRY NOT FILLED — EXPIRED" in expired
     assert "not a loss" in expired
     assert "💰" not in expired and "WIN" not in expired and "LOSS" not in expired
 
@@ -312,7 +312,7 @@ def test_delayed_alert_shows_event_time_and_notification_time(market):
     text = msg(event)
 
     assert "⚠️ ⏰ DELAYED ALERT" in text
-    assert "🟢 🎯 TP1 REACHED" in text          # status still visible
+    assert "🎯 🟢 TP1 REACHED" in text          # status still visible
     assert "NOT a live update" in text
     assert "Event time: 2026-12-08 10:01 UTC (11:01" in text
     assert "Notified: 2026-12-09 10:00 UTC (11:00" in text

@@ -217,7 +217,7 @@ def test_dashboard_messages_layout_and_wording():
     ]
 
     all_text = texts[0]
-    for needle in ("📊", "PERFORMANCE UPDATE · ALL MARKETS", "Published: 10",
+    for needle in ("📊", "PERFORMANCE REPORT · ALL MARKETS", "Published: 10",
                    "Pending entry: 1", "Entries activated: 6",
                    "Entry not filled / expired: 2", "(not losses)",
                    "Ambiguous", "TP1 reached", "TP2 reached",
@@ -277,7 +277,7 @@ def test_pending_signal_message(monkeypatch):
 
     text = nt.format_signal_message(sig, "CRYPTO")
 
-    assert "🔵 📡 SIGNAL PUBLISHED — PENDING ENTRY" in text
+    assert "⏳ 🔵 SIGNAL PUBLISHED — PENDING ENTRY" in text
     assert "Position: PENDING — not active yet" in text
     assert "opens only if price trades up to the entry within 15 min" in text
     assert "no position, no loss" in text
@@ -315,7 +315,7 @@ def test_expiry_messages_by_reason(reason, words):
         "EXPIRED", status="EXPIRED", result="EXPIRED",
         expiry_reason=reason))
 
-    assert "⚪ ⏳ ENTRY NOT FILLED / EXPIRED" in text
+    assert "⏰ ⚪ ENTRY NOT FILLED — EXPIRED" in text
     assert words in text and "Position: NOT OPENED" in text
     assert "not a loss" in text
     assert "LOSS" not in text.replace("not a loss", "")

@@ -113,9 +113,9 @@ def test_status_and_performance_work_for_everyone(bot, monkeypatch, tmp_db):
     run(bot.performance_command(update, ctx()))
     texts = [c[0][0] for c in msg.reply_text.call_args_list]
     assert len(texts) == 3                       # ALL, CRYPTO, FOREX
-    assert "PERFORMANCE UPDATE · ALL MARKETS" in texts[0]
-    assert "PERFORMANCE UPDATE · CRYPTO" in texts[1]
-    assert "PERFORMANCE UPDATE · FOREX" in texts[2]
+    assert "PERFORMANCE REPORT · ALL MARKETS" in texts[0]
+    assert "PERFORMANCE REPORT · CRYPTO" in texts[1]
+    assert "PERFORMANCE REPORT · FOREX" in texts[2]
     assert "not proof of future profitability" in texts[0]
     assert "insufficient data" in texts[0]
     assert all(len(t) < 4096 for t in texts)

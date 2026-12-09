@@ -90,4 +90,4 @@ Run it yourself: `for k in $(seq 0 14); do TEST_CLOCK_SHIFT_MIN=$k python -m pyt
 | Load and long-run behaviour (days of running, large database) | Not feasible here | Unknown |
 | Real signal frequency | Needs live data | Unknown. See the note in `AUDIT_RESULTS.md` |
 
-## Reliability upgrade: 292 passed, 0 failed
+## Reliability upgrade: 304 passed, 0 failed

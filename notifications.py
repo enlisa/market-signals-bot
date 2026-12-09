@@ -231,7 +231,7 @@ def classify_event(event):
 
     if event_type == "TP1":
         return {
-            "key": "TP1", "emoji": "🟢 🎯", "title": "TP1 REACHED",
+            "key": "TP1", "emoji": "🎯 🟢", "title": "TP1 REACHED",
             "final": False, "r": None, "position": "ACTIVE",
             "note": "Partial milestone. Position still open, "
                     "final result pending. Not a full win.",
@@ -283,7 +283,7 @@ def classify_event(event):
 
         if abs(r) <= BREAK_EVEN_TOLERANCE:
             return {
-                "key": "BREAK_EVEN", "emoji": "🟡 🤝",
+                "key": "BREAK_EVEN", "emoji": "🤝 🟡",
                 "title": "BREAK EVEN", "final": True,
                 "position": "CLOSED", "r": r,
                 "note": "Stopped after TP1; the result is flat "
@@ -292,7 +292,7 @@ def classify_event(event):
 
         if r > 0:
             return {
-                "key": "STOP_PARTIAL_PROFIT", "emoji": "🟢 🛑",
+                "key": "STOP_PARTIAL_PROFIT", "emoji": "🛑 🟢",
                 "title": "STOPPED AFTER TARGETS — PARTIAL PROFIT",
                 "final": True, "position": "CLOSED", "r": r,
                 "note": "Stop hit after TP1 and TP2. "
@@ -300,7 +300,7 @@ def classify_event(event):
             }
 
         return {
-            "key": "STOP_LOSS_LOSS", "emoji": "🔴 🛑",
+            "key": "STOP_LOSS_LOSS", "emoji": "🛑 🔴",
             "title": "STOP LOSS — LOSS", "final": True,
             "position": "CLOSED", "r": r,
             "note": "The position was active and the stop is confirmed.",
@@ -323,8 +323,8 @@ def classify_event(event):
         )
 
         return {
-            "key": "EXPIRED", "emoji": "⚪ ⏳",
-            "title": "ENTRY NOT FILLED / EXPIRED", "final": True,
+            "key": "EXPIRED", "emoji": "⏰ ⚪",
+            "title": "ENTRY NOT FILLED — EXPIRED", "final": True,
             "position": "NOT OPENED", "r": None,
             "note": f"{detail} No position was opened, so this is "
                     "not a loss.",
@@ -373,11 +373,11 @@ def _header(market):
 
 def _levels(signal):
     return (
-        f"🎯 Entry: {format_price(signal['entry'])}\n"
-        f"🛑 Stop Loss: {format_price(signal['stop_loss'])}\n"
-        f"🟢 TP1: {format_price(signal['tp1'])}\n"
-        f"💚 TP2: {format_price(signal['tp2'])}\n"
-        f"🏆 TP3: {format_price(signal['tp3'])}"
+        f"🎯 Entry: <code>{format_price(signal['entry'])}</code>\n"
+        f"🛑 Stop Loss: <code>{format_price(signal['stop_loss'])}</code>\n"
+        f"🟢 TP1: <code>{format_price(signal['tp1'])}</code>\n"
+        f"💚 TP2: <code>{format_price(signal['tp2'])}</code>\n"
+        f"🏆 TP3: <code>{format_price(signal['tp3'])}</code>"
     )
 
 
@@ -440,8 +440,15 @@ def format_signal_message(signal, market):
     direction_name = str(signal["direction"]).upper()
     direction = DIRECTION_BADGE.get(direction_name, direction_name)
 
+    if signal.get("entry_mode") == "LIMIT":
+        entry_type = f"{market} PAPER LIMIT ENTRY"
+        entry_note = (
+            "Entry reference: limit level, waits until price reaches it.\n"
+            "No automatic trading."
+        )
+
     if pending:
-        title = "🔵 📡 SIGNAL PUBLISHED — PENDING ENTRY"
+        title = "⏳ 🔵 SIGNAL PUBLISHED — PENDING ENTRY"
         verb = "up to" if direction_name == "LONG" else "down to"
         minutes = config.ENTRY_VALIDITY_MINUTES.get(market, 15)
         state = (
@@ -452,7 +459,7 @@ def format_signal_message(signal, market):
             "TP/SL events can only follow an ENTRY ACTIVATED message.\n\n"
         )
     else:
-        title = "🔵 📡 SIGNAL PUBLISHED — ENTRY ACTIVE"
+        title = "📡 🔵 SIGNAL PUBLISHED — ENTRY ACTIVE"
         state = (
             "📍 Position: ACTIVE — simulated market entry filled at "
             "publication\n\n"
@@ -466,8 +473,8 @@ def format_signal_message(signal, market):
         f"{RULE}\n"
         f"{bold(title)}\n"
         f"{RULE}\n\n"
-        f"Symbol: {esc(signal['symbol'])}\n"
-        f"Direction: {direction}\n"
+        f"Symbol: <b>{esc(signal['symbol'])}</b>\n"
+        f"Direction: <b>{direction}</b>\n"
         f"Entry type: {entry_type}\n\n"
         f"{state}"
         f"{_levels(signal)}\n\n"
@@ -510,7 +517,7 @@ def format_event_message(event, now=None):
     price_text = ""
 
     if price_map.get(event_type) is not None:
-        price_text = f"\nPrice: {format_price(price_map[event_type])}"
+        price_text = f"\nPrice: <code>{format_price(price_map[event_type])}</code>"
 
     event_moment = parse_event_time(
         event.get("event_time") or event.get("candle_time")
@@ -531,8 +538,8 @@ def format_event_message(event, now=None):
     direction = DIRECTION_BADGE.get(direction_name, direction_name)
 
     lines.append(
-        f"Symbol: {esc(signal['symbol'])}\n"
-        f"Direction: {direction}"
+        f"Symbol: <b>{esc(signal['symbol'])}</b>\n"
+        f"Direction: <b>{direction}</b>"
         f"{price_text}"
     )
 
@@ -685,7 +692,7 @@ def format_dashboard_message(name, d, include_definitions=False):
     }.get(name, "")
 
     lines = [
-        bold(f"📊 PERFORMANCE UPDATE · {name}"),
+        bold(f"📊 PERFORMANCE REPORT · {name}"),
         RULE,
         bold("Signals"),
         f"Published: {d['published']}",

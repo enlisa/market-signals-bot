@@ -551,7 +551,7 @@ def test_monitor_expires_unfilled_signal_and_ignores_late_fill(
     assert events[0]["event_time"].startswith(
         (start + pd.Timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M"))
     text = bot.format_event(events[0])
-    assert "ENTRY NOT FILLED / EXPIRED" in text and "not a loss" in text
+    assert "ENTRY NOT FILLED — EXPIRED" in text and "not a loss" in text
     assert "DELAYED ALERT" in text
 
     # a second monitor run produces nothing more
