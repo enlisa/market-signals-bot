@@ -317,7 +317,7 @@ def test_legacy_pending_entry_and_expiry(tmp_db):
     sid = st.register_signal(sig, "CRYPTO")  # no execution price
     assert row(tmp_db, sid)["status"] == "PENDING_ENTRY"
 
-    assert candle(sid, 1, 99.0, 98.5) == []     # entry not reached
+    assert candle(sid, 1, 99.5, 99.2) == []     # entry not reached
     events = candle(sid, 2, 100.2, 99.5)
     assert [e["type"] for e in events] == ["ENTRY_REACHED"]
 

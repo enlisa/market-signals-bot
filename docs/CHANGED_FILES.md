@@ -68,3 +68,12 @@ Behaviour change to be aware of: the schema gate is less strict than before
 (nullable unknown columns pass). This follows your instruction to preserve
 compatibility with the existing database; it is safe because migrations only
 add columns and indexes.
+
+## Reliability upgrade (marketscope-reliability-upgrade)
+Modified: config.py, main.py, signal_tracker.py, tests/conftest.py,
+tests/test_telegram_security.py, tests/test_tracker.py.
+New: notifications.py, audit_history.py, tests/test_lifecycle.py,
+tests/test_notifications.py, tests/test_dashboard_and_audit.py,
+docs/ENTRY_EXPIRY.md, docs/HISTORICAL_AUDIT.md, docs/FOREX_INVESTIGATION.md.
+New optional env vars: ENTRY_MODEL, ENTRY_VALIDITY_MINUTES_CRYPTO/FOREX.
+No schema migration added; event_price preserved.

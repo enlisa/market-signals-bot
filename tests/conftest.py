@@ -38,3 +38,22 @@ def no_real_sleep(monkeypatch):
 
     monkeypatch.setattr(http_client, "_sleep", lambda s: None)
     monkeypatch.setattr(http_client, "_random", lambda: 0.0)
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "pending_model: run with ENTRY_MODEL=PENDING (the production "
+        "default). All other tests run with IMMEDIATE so older tests keep "
+        "their original fill assumptions.",
+    )
+
+
+@pytest.fixture(autouse=True)
+def entry_model(request, monkeypatch):
+    import config
+
+    pending = request.node.get_closest_marker("pending_model") is not None
+    monkeypatch.setattr(
+        config, "ENTRY_MODEL", "PENDING" if pending else "IMMEDIATE"
+    )

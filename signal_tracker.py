@@ -35,7 +35,7 @@ DB_PATH = db.get_db_path()
 ENTRY_VALIDITY_MINUTES = config.ENTRY_VALIDITY_MINUTES
 
 OPEN_STATUSES = ("PENDING_ENTRY", "ACTIVE")
-TERMINAL_EVENTS = ("STOP_LOSS", "TP3", "EXPIRED", "TIMEOUT")
+TERMINAL_EVENTS = ("STOP_LOSS", "TP3", "EXPIRED", "TIMEOUT", "AMBIGUOUS")
 
 
 class SignalRejected(Exception):
@@ -475,6 +475,22 @@ def register_signal_ex(
     validity = ENTRY_VALIDITY_MINUTES.get(market, 15)
     expires_at = signal_time + timedelta(minutes=validity)
 
+    # PENDING mode: the expiry clock starts at publication (registration)
+    # and is stored, so restarts and notifications never reset it.
+    # Only genuine LIMIT entries wait. MARKET (crypto bid/ask) and
+    # PAPER_REFERENCE (forex last close) are simulated executions at
+    # publication and are ACTIVE immediately.
+    # ENTRY_MODEL=IMMEDIATE is an emergency switch that disables waiting.
+    pending_mode = (
+        execution_price is not None
+        and entry_mode == "LIMIT"
+        and config.ENTRY_MODEL == "PENDING"
+    )
+
+    if pending_mode:
+        published_at = utc_now()
+        expires_at = published_at + timedelta(minutes=validity)
+
     reference_entry = values["entry"]
     risk_distance = abs(reference_entry - values["stop_loss"])
 
@@ -513,8 +529,9 @@ def register_signal_ex(
 
     tp1_r, tp2_r, tp3_r = config.TP_MULTIPLES
 
-    # MARKET: crypto simulated bid/ask entry.
-    # PAPER_REFERENCE: forex last closed 1m candle close.
+    # MARKET: crypto simulated bid/ask entry (active at publication).
+    # PAPER_REFERENCE: forex last closed 1m candle close (active).
+    # LIMIT: entry level that must be reached later (PENDING_ENTRY).
     # LEGACY: pending-entry behaviour kept for old callers.
     if execution_price is not None:
         actual_entry = float(execution_price)
@@ -523,7 +540,7 @@ def register_signal_ex(
         if actual_entry <= 0:
             raise ValueError("Invalid execution price")
 
-        if mode not in ("MARKET", "PAPER_REFERENCE"):
+        if mode not in ("MARKET", "PAPER_REFERENCE", "LIMIT"):
             raise ValueError("Invalid entry mode")
 
         if direction == "LONG":
@@ -537,18 +554,28 @@ def register_signal_ex(
             tp2 = actual_entry - tp2_r * risk_distance
             tp3 = actual_entry - tp3_r * risk_distance
 
-        status = "ACTIVE"
-        actual_entry_time = time_string(entry_time)
+        if pending_mode:
+            # Published, not filled. Only candles that START after the
+            # publication minute may activate it.
+            status = "PENDING_ENTRY"
+            actual_entry_time = None
+            cutoff = published_at.replace(second=0, microsecond=0)
 
-        # For reference-price entries, store the signal candle's open
-        # timestamp so that candle is never processed as post-entry.
-        if mode == "PAPER_REFERENCE":
-            last_candle_time = time_string(
-                signal.get("entry_candle_open_time")
-                or signal_time
-            )
+            last_candle_time = time_string(cutoff)
+
         else:
-            last_candle_time = None
+            status = "ACTIVE"
+            actual_entry_time = time_string(entry_time)
+
+            # For reference-price entries, store the signal candle's open
+            # timestamp so that candle is never processed as post-entry.
+            if mode == "PAPER_REFERENCE":
+                last_candle_time = time_string(
+                    signal.get("entry_candle_open_time")
+                    or signal_time
+                )
+            else:
+                last_candle_time = None
 
     else:
         actual_entry = reference_entry
@@ -647,7 +674,9 @@ def register_signal_ex(
 
             signal_id = cursor.lastrowid
 
-            if execution_price is not None:
+            # A pending signal has NO entry yet: the ENTRY event is
+            # written only when the entry level is actually reached.
+            if execution_price is not None and not pending_mode:
                 insert_event(
                     conn,
                     signal_id,
@@ -725,11 +754,145 @@ def get_open_signals(market=None):
 # MONITORING
 # =========================================================
 
+def _expire_in_txn(conn, signal, when, reason):
+    """
+    End a PENDING_ENTRY signal without a fill. Never a loss. The reason
+    is stored in the event details; the deadline stays in expires_at.
+    """
+    signal_id = signal["id"]
+    when = parse_time(when)
+
+    inserted = insert_event(
+        conn,
+        signal_id,
+        "EXPIRED",
+        when,
+        None,
+        {"reason": reason, "expires_at": signal.get("expires_at")},
+    )
+
+    if not inserted:
+        return None
+
+    conn.execute("""
+        UPDATE tracked_signals
+        SET status = 'EXPIRED',
+            result = 'EXPIRED',
+            exit_time = ?,
+            last_candle_time = ?
+        WHERE id = ? AND status = 'PENDING_ENTRY'
+    """, (time_string(when), time_string(when), signal_id))
+
+    signal.update({
+        "status": "EXPIRED",
+        "result": "EXPIRED",
+        "exit_time": time_string(when),
+        "last_candle_time": time_string(when),
+        "expiry_reason": reason,
+    })
+
+    return event_result("EXPIRED", signal)
+
+
+def _close_ambiguous_in_txn(conn, signal, when):
+    signal_id = signal["id"]
+    when = parse_time(when)
+
+    inserted = insert_event(
+        conn,
+        signal_id,
+        "AMBIGUOUS",
+        when,
+        None,
+        {"reason": "entry_and_stop_in_same_candle_order_unknown"},
+    )
+
+    if not inserted:
+        return None
+
+    conn.execute("""
+        UPDATE tracked_signals
+        SET status = 'CLOSED',
+            result = 'AMBIGUOUS',
+            exit_time = ?,
+            last_candle_time = ?
+        WHERE id = ? AND status = 'PENDING_ENTRY'
+    """, (time_string(when), time_string(when), signal_id))
+
+    signal.update({
+        "status": "CLOSED",
+        "result": "AMBIGUOUS",
+        "exit_time": time_string(when),
+        "last_candle_time": time_string(when),
+    })
+
+    return event_result("AMBIGUOUS", signal)
+
+
+def expire_overdue(signal_id, now=None):
+    """
+    Expire a PENDING_ENTRY signal whose deadline has passed, by the
+    clock, independent of whether candle data arrived. Restart-safe: it
+    uses only stored values (expires_at, last_candle_time).
+
+    The signal is expired once all candles of its validity window were
+    evaluated, or after a data grace period (reason recorded) when the
+    window could not be fully evaluated. Returns an event or None.
+    """
+    db.ensure_ready()
+
+    now = parse_time(now)
+
+    with db.transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM tracked_signals WHERE id = ?",
+            (signal_id,),
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        signal = dict(row)
+
+        if signal["status"] != "PENDING_ENTRY":
+            return None
+
+        expires_at = _try_parse(signal.get("expires_at"))
+
+        if expires_at is None or now < expires_at:
+            return None
+
+        last = _try_parse(signal.get("last_candle_time"))
+
+        complete = (
+            last is not None
+            and last + timedelta(minutes=1) >= expires_at
+        )
+
+        grace = timedelta(
+            minutes=config.EXPIRY_DATA_GRACE_MINUTES.get(
+                signal["market"], 30
+            )
+        )
+
+        if not complete and now < expires_at + grace:
+            return None
+
+        reason = (
+            "entry_not_reached"
+            if complete
+            else "expired_without_complete_data"
+        )
+
+        return _expire_in_txn(conn, signal, expires_at, reason)
+
+
 def update_signal(
     signal_id,
     high=None,
     low=None,
     candle_time=None,
+    open_price=None,
     event_type=None,
     price=None,
     details=None,
@@ -769,35 +932,22 @@ def update_signal(
             return events
 
         if status == "PENDING_ENTRY":
-            expires_at = signal.get("expires_at")
+            expires_at = _try_parse(signal.get("expires_at"))
 
-            if expires_at and candle_time > parse_time(expires_at):
-                inserted = insert_event(
-                    conn, signal_id, "EXPIRED", candle_time
+            # A candle may activate the entry only if it was COMPLETE
+            # before the deadline. A candle that ends after the deadline
+            # (or later) is never used: the signal expires instead.
+            # Data that arrives late does not extend the deadline.
+            if (
+                expires_at is not None
+                and candle_time + timedelta(minutes=1) > expires_at
+            ):
+                event = _expire_in_txn(
+                    conn, signal, expires_at, "entry_not_reached"
                 )
 
-                if inserted:
-                    conn.execute("""
-                        UPDATE tracked_signals
-                        SET status = 'EXPIRED',
-                            result = 'EXPIRED',
-                            exit_time = ?,
-                            last_candle_time = ?
-                        WHERE id = ?
-                    """, (
-                        time_string(candle_time),
-                        time_string(candle_time),
-                        signal_id,
-                    ))
-
-                    signal.update({
-                        "status": "EXPIRED",
-                        "result": "EXPIRED",
-                        "exit_time": time_string(candle_time),
-                        "last_candle_time": time_string(candle_time),
-                    })
-
-                    events.append(event_result("EXPIRED", signal))
+                if event:
+                    events.append(event)
 
                 return events
 
@@ -807,11 +957,17 @@ def update_signal(
             high = float(high)
             low = float(low)
             entry = float(signal["entry"])
+            stop = float(signal["stop_loss"])
+            direction = signal["direction"]
 
-            if signal["direction"] == "LONG":
+            # Entry level semantics (unchanged): LONG activates when
+            # price trades UP to the entry, SHORT when it trades DOWN.
+            if direction == "LONG":
                 entry_reached = high >= entry
+                stop_touched = low <= stop
             else:
                 entry_reached = low <= entry
+                stop_touched = high >= stop
 
             conn.execute("""
                 UPDATE tracked_signals
@@ -820,7 +976,48 @@ def update_signal(
             """, (time_string(candle_time), signal_id))
 
             if not entry_reached:
+                if stop_touched:
+                    # The stop level was reached while no position
+                    # existed. That is NOT a loss: the setup is
+                    # invalidated and the signal ends as not filled.
+                    event = _expire_in_txn(
+                        conn,
+                        signal,
+                        candle_time,
+                        "stop_level_reached_before_entry",
+                    )
+
+                    if event:
+                        events.append(event)
+
                 return events
+
+            if stop_touched:
+                # Entry and stop both inside one candle. The entry came
+                # first only if the candle OPENED at or beyond the entry
+                # level; then the position existed before price could
+                # reach the stop. Otherwise the order is unknown and no
+                # sequence is invented: the signal is closed as AMBIGUOUS
+                # (no win, no loss, excluded from R statistics).
+                if open_price is None:
+                    entry_first = False
+                else:
+                    open_price = float(open_price)
+                    entry_first = (
+                        open_price >= entry
+                        if direction == "LONG"
+                        else open_price <= entry
+                    )
+
+                if not entry_first:
+                    event = _close_ambiguous_in_txn(
+                        conn, signal, candle_time
+                    )
+
+                    if event:
+                        events.append(event)
+
+                    return events
 
             inserted = insert_event(
                 conn, signal_id, "ENTRY", candle_time, entry
@@ -848,7 +1045,12 @@ def update_signal(
             })
 
             events.append(event_result("ENTRY_REACHED", signal))
-            return events
+
+            # The activation candle is evaluated as a post-entry candle
+            # (stop priority if stop and targets share it). This is valid
+            # because price must cross the entry level before it can
+            # reach any target, and the stop case was resolved above.
+            status = "ACTIVE"
 
         if status != "ACTIVE":
             return events
@@ -1249,3 +1451,329 @@ def get_performance(market=None):
         "stopped_after_target": stopped_after_target,
         "score_bands": score_bands,
     }
+
+
+# =========================================================
+# DASHBOARD (/performance)
+# =========================================================
+
+BREAK_EVEN_TOLERANCE = 1e-6
+
+
+def _stored_r(signal):
+    value = signal.get("realized_r")
+
+    if value is not None:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            pass
+
+    derived = scaled_r(signal)
+
+    return None if derived is None else float(derived)
+
+
+def _percentile(values, fraction):
+    ordered = sorted(values)
+
+    if not ordered:
+        return None
+
+    index = min(len(ordered) - 1, int(round(fraction * (len(ordered) - 1))))
+
+    return ordered[index]
+
+
+def _rate(numerator, denominator):
+    low_high = wilson_interval(numerator, denominator)
+
+    return {
+        "numerator": numerator,
+        "denominator": denominator,
+        "pct": (
+            round(numerator / denominator * 100, 1)
+            if denominator else None
+        ),
+        "ci": low_high if denominator >= config.MIN_SAMPLE_SIZE else None,
+        "meaningful": denominator >= config.MIN_SAMPLE_SIZE,
+    }
+
+
+def classify_signal(signal):
+    """
+    One mutually exclusive outcome per signal row.
+
+    pending, active, not_filled, ambiguous, full_win, stop_loss,
+    break_even, partial_profit_stop, timeout, closed_other
+    """
+    status = signal.get("status")
+    result = signal.get("result")
+
+    if status == "PENDING_ENTRY":
+        return "pending", None
+
+    if status == "ACTIVE":
+        return "active", None
+
+    if status == "EXPIRED":
+        return "not_filled", None
+
+    if status != "CLOSED":
+        return "closed_other", None
+
+    if result == "AMBIGUOUS":
+        return "ambiguous", None
+
+    if result == "TP3":
+        return "full_win", _stored_r(signal)
+
+    if result == "SL":
+        r = _stored_r(signal)
+
+        if r is None:
+            return "closed_other", None
+
+        if abs(r) <= BREAK_EVEN_TOLERANCE:
+            return "break_even", r
+
+        if r > 0:
+            return "partial_profit_stop", r
+
+        return "stop_loss", r
+
+    if result == "TIMEOUT":
+        return "timeout", _stored_r(signal)
+
+    if result == "EXPIRED":
+        return "not_filled", None
+
+    return "closed_other", None
+
+
+def _summarise(signals, fill_minutes):
+    counts = {
+        key: 0 for key in (
+            "pending", "active", "not_filled", "ambiguous", "full_win",
+            "stop_loss", "break_even", "partial_profit_stop", "timeout",
+            "closed_other",
+        )
+    }
+    r_values = []
+    net_values = []
+    tp1 = tp2 = 0
+    bands = {
+        label: {
+            "signals": 0, "activated": 0, "closed": 0, "decided": 0,
+            "tp3": 0, "sl": 0, "other_exits": 0, "r": [],
+        }
+        for label in SCORE_BANDS
+    }
+
+    for signal in signals:
+        outcome, r = classify_signal(signal)
+        counts[outcome] += 1
+
+        activated = outcome not in ("pending", "not_filled", "ambiguous")
+        closed_position = outcome in (
+            "full_win", "stop_loss", "break_even", "partial_profit_stop",
+            "timeout", "closed_other",
+        )
+
+        if activated and (
+            signal.get("tp1_hit") or signal.get("tp2_hit")
+            or signal.get("tp3_hit") or outcome == "full_win"
+        ):
+            tp1 += 1
+
+        if activated and (
+            signal.get("tp2_hit") or signal.get("tp3_hit")
+            or outcome == "full_win"
+        ):
+            tp2 += 1
+
+        if closed_position and r is not None:
+            r_values.append(r)
+
+            if signal["market"] == "CRYPTO":
+                cost = fee_cost_r(signal)
+
+                if cost is not None:
+                    net_values.append(r - cost)
+
+        score = signal.get("quality_score")
+
+        if score is not None:
+            band = bands[_band_for(float(score))]
+            band["signals"] += 1
+
+            if activated:
+                band["activated"] += 1
+
+            if closed_position:
+                band["closed"] += 1
+
+                if r is not None:
+                    band["r"].append(r)
+
+            if outcome == "full_win":
+                band["tp3"] += 1
+                band["decided"] += 1
+            elif outcome == "stop_loss":
+                band["sl"] += 1
+                band["decided"] += 1
+            elif outcome in (
+                "break_even", "partial_profit_stop", "timeout",
+                "closed_other",
+            ):
+                band["other_exits"] += 1
+
+    closed_positions = sum(
+        counts[k] for k in (
+            "full_win", "stop_loss", "break_even",
+            "partial_profit_stop", "timeout", "closed_other",
+        )
+    )
+
+    activated = counts["active"] + closed_positions
+    decided = counts["full_win"] + counts["stop_loss"]
+
+    positives = [r for r in r_values if r > BREAK_EVEN_TOLERANCE]
+    negatives = [r for r in r_values if r < -BREAK_EVEN_TOLERANCE]
+
+    if negatives and len(r_values) >= config.MIN_SAMPLE_SIZE:
+        profit_factor = round(sum(positives) / abs(sum(negatives)), 2)
+        pf_note = None
+    elif not negatives:
+        profit_factor = None
+        pf_note = "no losing trades yet"
+    else:
+        profit_factor = None
+        pf_note = (
+            f"needs {config.MIN_SAMPLE_SIZE}+ closed trades "
+            f"(have {len(r_values)})"
+        )
+
+    for band in bands.values():
+        values = band.pop("r")
+        band["avg_r"] = (
+            round(sum(values) / len(values), 3) if values else None
+        )
+        band["meaningful"] = band["decided"] >= config.MIN_SAMPLE_SIZE
+
+    published = len(signals)
+    reconciles = published == (
+        counts["pending"] + counts["active"] + counts["not_filled"]
+        + counts["ambiguous"] + closed_positions
+    )
+
+    return {
+        "published": published,
+        "pending": counts["pending"],
+        "active": counts["active"],
+        "activated": activated,
+        "closed": closed_positions,
+        "not_filled": counts["not_filled"],
+        "ambiguous": counts["ambiguous"],
+        "tp1_reached": tp1,
+        "tp2_reached": tp2,
+        "tp3_reached": counts["full_win"],
+        "full_wins": counts["full_win"],
+        "stop_losses": counts["stop_loss"],
+        "break_even": counts["break_even"],
+        "partial_profit_stops": counts["partial_profit_stop"],
+        "timeouts": counts["timeout"],
+        "closed_other": counts["closed_other"],
+        "r_n": len(r_values),
+        "avg_r": (
+            round(sum(r_values) / len(r_values), 3) if r_values else None
+        ),
+        "net_r": round(sum(r_values), 2) if r_values else None,
+        "net_r_est": (
+            round(sum(net_values), 2) if net_values else None
+        ),
+        "avg_r_net_est": (
+            round(sum(net_values) / len(net_values), 3)
+            if net_values else None
+        ),
+        "net_est_n": len(net_values),
+        "full_win_rate": _rate(counts["full_win"], decided),
+        "positive_rate": _rate(len(positives), len(r_values)),
+        "profit_factor": profit_factor,
+        "profit_factor_note": pf_note,
+        "fill_time": {
+            "n": len(fill_minutes),
+            "median": _percentile(fill_minutes, 0.5)
+            if len(fill_minutes) >= 5 else None,
+            "p90": _percentile(fill_minutes, 0.9)
+            if len(fill_minutes) >= 5 else None,
+        },
+        "bands": bands,
+        "reconciles": reconciles,
+    }
+
+
+def get_dashboard(market=None, entry_mode=None):
+    """
+    Read-only statistics for /performance. Every signal is counted exactly
+    once, in exactly one outcome. Unfilled/expired and ambiguous signals are
+    never losses. Crypto and Forex are summarised independently.
+    """
+    db.ensure_ready()
+
+    with db.connection() as conn:
+        rows = [
+            dict(r) for r in conn.execute("SELECT * FROM tracked_signals")
+        ]
+        entry_ids = {
+            r[0] for r in conn.execute(
+                "SELECT signal_id FROM signal_events "
+                "WHERE event_type = 'ENTRY'"
+            )
+        }
+
+    if market:
+        rows = [r for r in rows if r["market"] == str(market).upper()]
+
+    if entry_mode:
+        wanted = str(entry_mode).upper()
+        rows = [
+            r for r in rows
+            if (r.get("entry_mode") or "LEGACY") == wanted
+        ]
+
+    fill_minutes = []
+
+    for row in rows:
+        if row["id"] not in entry_ids:
+            continue
+
+        created = _try_parse(row.get("created_at"))
+        filled = _try_parse(row.get("entry_time"))
+
+        if created and filled and filled >= created:
+            fill_minutes.append((filled - created).total_seconds() / 60)
+
+    summary = _summarise(rows, fill_minutes)
+
+    # Entry models are reported separately: MARKET / PAPER_REFERENCE are
+    # filled at publication, LIMIT entries wait and may expire unfilled.
+    models = {}
+
+    for mode in ("MARKET", "PAPER_REFERENCE", "LIMIT", "LEGACY"):
+        subset = [
+            r for r in rows if (r.get("entry_mode") or "LEGACY") == mode
+        ]
+
+        if subset:
+            part = _summarise(subset, [])
+            models[mode] = {
+                key: part[key] for key in (
+                    "published", "pending", "active", "closed",
+                    "not_filled", "stop_losses", "full_wins", "net_r",
+                )
+            }
+
+    summary["entry_models"] = models
+
+    return summary

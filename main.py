@@ -45,7 +45,9 @@ from signal_tracker import (
     get_open_signals,
     update_signal,
     timeout_stale_signal,
+    expire_overdue,
     get_performance,
+    get_dashboard,
 )
 
 
@@ -309,187 +311,27 @@ def prepare_forex_reference_entry(signal):
 # FORMATTING
 # =========================================================
 
-def format_price(value):
-    value = float(value)
+# Message design lives in notifications.py (presentation only).
+from notifications import (
+    NotificationGuard,
+    format_dashboard_message,
+    format_event_message,
+    format_price,
+    format_score_info,
+    format_signal_message,
+    strip_tags,
+)
 
-    if value >= 1000:
-        return f"{value:,.2f}"
-
-    if value >= 1:
-        return f"{value:.5f}"
-
-    return f"{value:.8f}"
-
-
-def format_score_info(signal):
-    score = signal.get("quality_score")
-
-    if score is None:
-        score_text = "Quality Score: N/A"
-    else:
-        score_text = f"Quality Score: {score}/100"
-
-    breakdown = signal.get("score_breakdown")
-
-    if not breakdown:
-        return score_text
-
-    if isinstance(breakdown, str):
-        try:
-            breakdown = json.loads(breakdown)
-        except (ValueError, TypeError):
-            return score_text + "\nScore breakdown: unavailable"
-
-    lines = [score_text, "Score breakdown:"]
-
-    if isinstance(breakdown, dict):
-        for name, value in breakdown.items():
-            lines.append(f"• {name}: {value}")
-
-    elif isinstance(breakdown, list):
-        for item in breakdown:
-            lines.append(f"• {item}")
-
-    return "\n".join(lines)
+# One guard per process: an event is announced at most once.
+NOTIFICATION_GUARD = NotificationGuard()
 
 
 def format_signal(signal, market):
-    score_info = format_score_info(signal)
-
-    if market == "CRYPTO":
-        entry_type = "CRYPTO PAPER MARKET ENTRY"
-        entry_note = (
-            "Entry uses Binance bid/ask as a simulated reference.\n"
-            "No automatic trading."
-        )
-        spread = signal.get("spread")
-
-        spread_text = (
-            f"Spread at entry: {format_price(spread)}\n"
-            if spread is not None
-            else ""
-        )
-
-        cost = signal.get("cost_to_risk")
-
-        if cost is not None:
-            spread_text += (
-                f"Est. cost / risk: {float(cost):.2f} "
-                "(spread + assumed fees)\n"
-            )
-
-    else:
-        entry_type = "FOREX PAPER REFERENCE ENTRY"
-        entry_note = (
-            "Entry uses the last closed 1m candle close.\n"
-            "Spread and slippage are not included.\n"
-            "No automatic trading."
-        )
-        spread_text = (
-            "Spread: Not included in paper reference\n"
-        )
-
-    return (
-        f"MARKETSCOPE | {market}\n\n"
-        f"Symbol: {signal['symbol']}\n"
-        f"Direction: {signal['direction']}\n"
-        f"Entry type: {entry_type}\n\n"
-        f"Entry: {format_price(signal['entry'])}\n"
-        f"Stop Loss: {format_price(signal['stop_loss'])}\n\n"
-        f"TP1: {format_price(signal['tp1'])}\n"
-        f"TP2: {format_price(signal['tp2'])}\n"
-        f"TP3: {format_price(signal['tp3'])}\n\n"
-        f"{spread_text}"
-        f"Risk/Reward to TP3: 1:4\n"
-        f"RSI: {signal.get('rsi', 'N/A')}\n\n"
-        f"{score_info}\n"
-        "Quality Score is a heuristic count of agreeing "
-        "conditions, not a probability of profit.\n\n"
-        f"Status: PAPER ONLY\n"
-        f"{entry_note}"
-    )
+    return format_signal_message(signal, market)
 
 
-def format_event(event):
-    signal = event["signal"]
-    event_type = event["type"]
-
-    messages = {
-        "ENTRY_REACHED": "ENTRY REACHED",
-        "TP1": "TAKE PROFIT 1 REACHED",
-        "TP2": "TAKE PROFIT 2 REACHED",
-        "TP3": "TAKE PROFIT 3 REACHED — POSITION CLOSED",
-        "STOP_LOSS": "STOP LOSS REACHED — POSITION CLOSED",
-        "EXPIRED": "EXPIRED — ENTRY NOT REACHED",
-        "TIMEOUT": "TIMEOUT — MAXIMUM HOLDING TIME REACHED",
-    }
-
-    title = messages.get(event_type, event_type)
-
-    price_map = {
-        "ENTRY_REACHED": signal["entry"],
-        "TP1": signal["tp1"],
-        "TP2": signal["tp2"],
-        "TP3": signal["tp3"],
-        "STOP_LOSS": signal["stop_loss"],
-        "TIMEOUT": signal.get("exit_price"),
-    }
-
-    price_text = ""
-
-    if price_map.get(event_type) is not None:
-        price_text = (
-            f"\nPrice: {format_price(price_map[event_type])}"
-        )
-
-    r_text = ""
-
-    if event_type in ("TP3", "STOP_LOSS", "TIMEOUT"):
-        realized = signal.get("realized_r")
-
-        if realized is not None:
-            r_text = (
-                f"\nRealized R (thirds scale-out model, "
-                f"before costs): {float(realized):+.2f}R"
-            )
-
-    late_text = ""
-
-    if event.get("late"):
-        late_text = (
-            "\nDelayed alert: based on a candle from "
-            f"{event.get('candle_time', 'earlier')}."
-        )
-
-    score_info = format_score_info(signal)
-
-    entry_mode = signal.get("entry_mode", "LEGACY")
-
-    if entry_mode == "PAPER_REFERENCE":
-        mode_note = (
-            "\nForex reference-price simulation. "
-            "Spread/slippage excluded."
-        )
-    elif entry_mode == "MARKET":
-        mode_note = "\nCrypto simulated bid/ask entry."
-    else:
-        mode_note = "\nLegacy paper signal."
-
-    return (
-        f"MARKETSCOPE | {signal['market']}\n\n"
-        f"{title}\n\n"
-        f"Symbol: {signal['symbol']}\n"
-        f"Direction: {signal['direction']}"
-        f"{price_text}{r_text}{late_text}\n\n"
-        f"Entry: {format_price(signal['entry'])}\n"
-        f"Stop Loss: {format_price(signal['stop_loss'])}\n"
-        f"TP1: {format_price(signal['tp1'])}\n"
-        f"TP2: {format_price(signal['tp2'])}\n"
-        f"TP3: {format_price(signal['tp3'])}\n\n"
-        f"{score_info}\n\n"
-        f"Paper tracking only. No automatic trading."
-        f"{mode_note}"
-    )
+def format_event(event, now=None):
+    return format_event_message(event, now=now)
 
 
 # =========================================================
@@ -500,12 +342,36 @@ async def broadcast(application, message):
     chat_ids = await asyncio.to_thread(get_subscribers)
 
     for chat_id in chat_ids:
-        for attempt in range(2):
+        plain = False
+
+        for attempt in range(3):
             try:
-                await application.bot.send_message(
-                    chat_id=chat_id,
-                    text=message,
-                )
+                try:
+                    if plain:
+                        await application.bot.send_message(
+                            chat_id=chat_id,
+                            text=strip_tags(message),
+                        )
+                    else:
+                        await application.bot.send_message(
+                            chat_id=chat_id,
+                            text=message,
+                            parse_mode="HTML",
+                        )
+
+                except Exception as exc:
+                    # Telegram rejected the markup: resend once as plain
+                    # text so formatting can never lose a notification.
+                    if (
+                        type(exc).__name__ == "BadRequest"
+                        and not plain
+                        and "parse" in str(exc).lower()
+                    ):
+                        plain = True
+                        continue
+
+                    raise
+
                 break
 
             except RetryAfter as exc:
@@ -734,16 +600,29 @@ def process_signal_candles(signal, df):
             high=float(candle["high"]),
             low=float(candle["low"]),
             candle_time=candle["open_time"].isoformat(),
+            open_price=float(candle["open"]),
         )
 
         candle_close = candle["open_time"] + pd.Timedelta(minutes=1)
 
-        if now - candle_close > late_after:
-            for event in candle_events:
+        for event in candle_events:
+            # Original event time (never the notification time).
+            if event["type"] == "EXPIRED":
+                happened = pd.Timestamp(
+                    parse_time(event["signal"]["exit_time"])
+                )
+                reference = happened
+            else:
+                happened = candle["open_time"]
+                reference = candle_close
+
+            event["event_time"] = happened.isoformat()
+            event["candle_time"] = happened.strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+
+            if now - reference > late_after:
                 event["late"] = True
-                event["candle_time"] = candle[
-                    "open_time"
-                ].strftime("%Y-%m-%d %H:%M UTC")
 
         events.extend(candle_events)
 
@@ -752,6 +631,7 @@ def process_signal_candles(signal, df):
                 "STOP_LOSS",
                 "TP3",
                 "EXPIRED",
+                "AMBIGUOUS",
             )
             for event in candle_events
         ):
@@ -775,6 +655,25 @@ def last_closed_close(df):
         return None
 
     return float(data.sort_values("open_time").iloc[-1]["close"])
+
+
+def stamp_event_time(event):
+    """Attach the original event time (the stored exit time) and the
+    delayed flag to an event produced by the clock rather than a candle."""
+    signal = event["signal"]
+    happened = parse_time(signal.get("exit_time"))
+    now = datetime.now(timezone.utc)
+    late_after = timedelta(
+        minutes=config.LATE_ALERT_MINUTES.get(
+            str(signal.get("market", "")).upper(), 30
+        )
+    )
+
+    event["event_time"] = happened.isoformat()
+    event["candle_time"] = happened.strftime("%Y-%m-%d %H:%M UTC")
+
+    if now - happened > late_after:
+        event["late"] = True
 
 
 def monitor_signals_sync(market, fetch):
@@ -803,11 +702,12 @@ def monitor_signals_sync(market, fetch):
     for signal in signals:
         df = market_data.get(signal["symbol"])
 
-        if df is None:
-            continue
-
         try:
-            signal_events = process_signal_candles(signal, df)
+            signal_events = (
+                process_signal_candles(signal, df)
+                if df is not None
+                else []
+            )
             events.extend(signal_events)
 
             finished = any(
@@ -815,7 +715,17 @@ def monitor_signals_sync(market, fetch):
                 for event in signal_events
             )
 
-            if not finished:
+            if not finished and signal.get("status") == "PENDING_ENTRY":
+                # Expiry is decided by the stored deadline and the clock,
+                # not by whether new data arrived (restart-safe).
+                expiry_event = expire_overdue(signal["id"])
+
+                if expiry_event:
+                    stamp_event_time(expiry_event)
+                    events.append(expiry_event)
+                    finished = True
+
+            if not finished and df is not None:
                 timeout_event = timeout_stale_signal(
                     signal["id"],
                     mark_price=last_closed_close(df),
@@ -834,7 +744,7 @@ def monitor_signals_sync(market, fetch):
     return events
 
 
-TERMINAL_TYPES = ("STOP_LOSS", "TP3", "EXPIRED", "TIMEOUT")
+TERMINAL_TYPES = ("STOP_LOSS", "TP3", "EXPIRED", "TIMEOUT", "AMBIGUOUS")
 
 
 def monitor_crypto_sync():
@@ -864,7 +774,7 @@ async def crypto_monitor_job(context):
     try:
         events = await asyncio.to_thread(monitor_crypto_sync)
 
-        for event in events:
+        for event in NOTIFICATION_GUARD.filter_new(events):
             await broadcast(
                 context.application,
                 format_event(event),
@@ -882,7 +792,7 @@ async def forex_monitor_job(context):
     try:
         events = await asyncio.to_thread(monitor_forex_sync)
 
-        for event in events:
+        for event in NOTIFICATION_GUARD.filter_new(events):
             await broadcast(
                 context.application,
                 format_event(event),
@@ -1263,40 +1173,41 @@ async def test_forex_command(
         )
 
 
+async def reply_html(update, text):
+    """Reply with Telegram HTML; fall back to plain text if rejected."""
+    try:
+        await update.message.reply_text(text, parse_mode="HTML")
+
+    except Exception as exc:
+        if type(exc).__name__ != "BadRequest":
+            raise
+
+        await update.message.reply_text(strip_tags(text))
+
+
 async def performance_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
 
     try:
-        total = await asyncio.to_thread(get_performance)
-        crypto = await asyncio.to_thread(get_performance, "CRYPTO")
-        forex = await asyncio.to_thread(get_performance, "FOREX")
+        total = await asyncio.to_thread(get_dashboard)
+        crypto = await asyncio.to_thread(get_dashboard, "CRYPTO")
+        forex = await asyncio.to_thread(get_dashboard, "FOREX")
 
-        message = (
-            "MARKETSCOPE PERFORMANCE\n\n"
-            + format_performance_section("ALL MARKETS", total)
-            + "\n"
-            + format_performance_section("CRYPTO", crypto)
-            + "\n"
-            + format_performance_section("FOREX", forex)
-            + "\n"
-            + format_score_bands(total)
-            + "\n\n"
-            "TP3 vs SL rate counts closed TP3 and Stop Loss "
-            "results only. Timeout and Expired are excluded.\n"
-            "R uses a thirds scale-out model (1/3 at TP1, TP2, "
-            "TP3; stop not moved), so a stop after TP1/TP2 is "
-            "not a full loss.\n"
-            "Crypto fee estimate assumes "
-            f"{config.CRYPTO_FEE_RATE * 100:.2f}% per side; "
-            "Forex spread/slippage are not modelled.\n"
-            "These are descriptive statistics, not proof of "
-            "future profitability.\n"
-            "Paper tracking only."
+        # One message per scope keeps each under Telegram's size limit.
+        await reply_html(
+            update,
+            format_dashboard_message(
+                "ALL MARKETS", total, include_definitions=True
+            ),
         )
-
-        await update.message.reply_text(message)
+        await reply_html(
+            update, format_dashboard_message("CRYPTO", crypto)
+        )
+        await reply_html(
+            update, format_dashboard_message("FOREX", forex)
+        )
 
     except Exception:
         logger.exception("Performance command failed")

@@ -111,10 +111,14 @@ def test_status_and_performance_work_for_everyone(bot, monkeypatch, tmp_db):
 
     update, msg = make_update(chat_id=7)
     run(bot.performance_command(update, ctx()))
-    text = msg.reply_text.call_args[0][0]
-    assert "MARKETSCOPE PERFORMANCE" in text
-    assert "not proof of future profitability" in text
-    assert "Sample too small" in text
+    texts = [c[0][0] for c in msg.reply_text.call_args_list]
+    assert len(texts) == 3                       # ALL, CRYPTO, FOREX
+    assert "PERFORMANCE REPORT · ALL MARKETS" in texts[0]
+    assert "PERFORMANCE REPORT · CRYPTO" in texts[1]
+    assert "PERFORMANCE REPORT · FOREX" in texts[2]
+    assert "not proof of future profitability" in texts[0]
+    assert "insufficient data" in texts[0]
+    assert all(len(t) < 4096 for t in texts)
 
 
 # ---------------------------------------------------------------
@@ -215,6 +219,7 @@ def test_publish_registers_broadcasts_and_dedupes(
     assert app.bot.send_message.await_count == 1
     text = app.bot.send_message.call_args.kwargs["text"]
     assert "CRYPTO PAPER MARKET ENTRY" in text
+    assert app.bot.send_message.call_args.kwargs["parse_mode"] == "HTML"
     assert "not a probability of profit" in text
     assert "Est. cost / risk" in text
 
@@ -293,7 +298,7 @@ def test_broadcast_marks_blocked_chat_and_continues(
         db.save_subscriber(c)
     monkeypatch.setattr(bot, "BROADCAST_DELAY_SECONDS", 0)
 
-    async def send(chat_id, text):
+    async def send(chat_id, text, **kwargs):
         if chat_id == 2:
             raise Forbidden("bot was blocked by the user")
 
@@ -322,7 +327,7 @@ def test_broadcast_retries_once_after_flood_control(
     monkeypatch.setattr(bot.asyncio, "sleep", fake_sleep)
     attempts = []
 
-    async def send(chat_id, text):
+    async def send(chat_id, text, **kwargs):
         attempts.append(1)
         if len(attempts) == 1:
             raise RetryAfter(3)
@@ -371,8 +376,10 @@ def test_monitor_closes_signal_and_flags_late_alert(
     assert [e["type"] for e in events] == ["TP1", "STOP_LOSS"]
     assert all(e.get("late") for e in events)
     text = bot.format_event(events[-1])
-    assert "Delayed alert" in text
-    assert "Realized R" in text and "+0.00R" in text
+    assert "DELAYED ALERT" in text
+    # TP1 then stop = 0.00R under the scale-out model -> BREAK EVEN, not LOSS
+    assert "BREAK EVEN" in text and "+0.00R" in text
+    assert "LOSS" not in text
     assert st.get_open_signals() == []
 
 
@@ -632,7 +639,9 @@ def test_environment_variable_names_are_backward_compatible():
         "TWELVE_DATA_MAX_PER_MINUTE", "HTTP_MAX_ATTEMPTS",
         "HTTP_BASE_DELAY", "HTTP_MAX_DELAY",
         "MANUAL_SCAN_COOLDOWN_SECONDS", "BACKTEST_DAYS",
-        "ANTHROPIC_API_KEY",       # only referenced for log redaction
+        "MANUAL_SCAN_COOLDOWN_SECONDS", "BACKTEST_DAYS",
+        "ENTRY_MODEL", "ENTRY_VALIDITY_MINUTES_CRYPTO",
+        "ENTRY_VALIDITY_MINUTES_FOREX",
     }
 
     assert existing <= names
