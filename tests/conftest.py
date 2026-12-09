@@ -1,0 +1,40 @@
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+STUBS = Path(__file__).resolve().parent / "stubs"
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Use the real python-telegram-bot when installed; otherwise the stub.
+USING_TELEGRAM_STUB = importlib.util.find_spec("telegram") is None
+
+if USING_TELEGRAM_STUB:
+    sys.path.insert(0, str(STUBS))
+
+
+@pytest.fixture
+def tmp_db(tmp_path, monkeypatch):
+    """A temporary database path. The production DB is never touched."""
+    import db
+
+    path = tmp_path / "data" / "signals.db"
+    monkeypatch.setenv("DATABASE_PATH", str(path))
+    db.reset_ready_cache()
+
+    yield path
+
+    db.reset_ready_cache()
+
+
+@pytest.fixture(autouse=True)
+def no_real_sleep(monkeypatch):
+    import http_client
+
+    monkeypatch.setattr(http_client, "_sleep", lambda s: None)
+    monkeypatch.setattr(http_client, "_random", lambda: 0.0)
