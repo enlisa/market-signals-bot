@@ -801,8 +801,10 @@ def test_partial_delivery_is_reported_clearly(bot, tmp_db, caplog):
     assert text.startswith("Export PARTIAL")
     assert f"Delivered: CSV zip ({sent[0]['filename']})" in text
     assert re.search(
-        r"NOT delivered: SQLite copy \(marketscope-backup-\d{8}T\d{6}Z"
-        r"\.db\.gz\)", text)
+        r"SQLite copy \(marketscope-backup-\d{8}T\d{6}Z\.db\.gz\) "
+        r"may not have been delivered", text)
+    assert "NOT delivered" not in text and "not delivered" not in text
+    assert "check this chat before retrying" in text
     assert "/export db again" in text
     assert TOKEN not in text and str(tmp_db) not in text
     assert "Export failed" not in text
@@ -819,8 +821,9 @@ def test_partial_delivery_is_never_audited_as_success(
     lines = audit_lines(caplog)
     assert len(lines) == 2 and "event=start" in lines[0]
     assert ("event=failure outcome=partial kind=csv+sqlite "
-            "delivered=csv_zip not_delivered=sqlite_copy "
+            "delivered=csv_zip delivery_unconfirmed=sqlite_copy "
             "error_type=ConnectionError") in lines[1]
+    assert "not_delivered" not in lines[1]
     joined = " ".join(lines)
     assert "event=success" not in joined and "outcome=delivered" not in \
         joined
@@ -890,3 +893,22 @@ def test_full_success_is_unchanged_and_logged_as_delivered(
     assert "event=success outcome=delivered" in audit_lines(caplog)[-1]
     assert "PARTIAL" not in " ".join(
         c[0][0] for c in msg.reply_text.call_args_list)
+
+
+def test_partial_wording_never_claims_certainty_about_the_failed_file(
+        bot, tmp_db):
+    legacy_db(tmp_db)
+    update, msg, sent = make_update()
+    fail_second_upload(msg, sent)
+    run(bot.export_command(update, ctx("db")))
+    text = msg.reply_text.call_args[0][0]
+    assert "may not have been delivered" in text
+    assert text.count("Delivered:") == 1            # only the confirmed zip
+    assert sent[0]["filename"] in text
+    assert "Export failed" not in text and "success" not in text.lower()
+
+
+def test_documentation_describes_partial_delivery_and_audit_fields():
+    doc = Path("docs/EXPORT_COMMAND.md").read_text()
+    assert "may not have been delivered" in doc
+    assert "outcome=partial" in doc and "delivery_unconfirmed" in doc

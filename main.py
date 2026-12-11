@@ -1211,22 +1211,26 @@ async def export_command(
     except Exception as exc:
         if delivered and in_flight:
             # Part of the export reached the admin: never "success", never
-            # a plain "failed" either. Say exactly what was and was not
-            # delivered. File names are timestamps only (no paths or ids).
+            # a plain "failed" either. Say exactly what was delivered and
+            # which file is unconfirmed (an upload that raised, e.g. on a
+            # timeout, may still have reached Telegram). File names are
+            # timestamps only (no paths or ids).
             missing = in_flight[1:]
             export_audit(
                 "failure", "partial", level=logging.ERROR, kind=kind,
                 delivered=",".join(d[0] for d in delivered),
-                not_delivered=in_flight[0],
+                delivery_unconfirmed=in_flight[0],
                 error_type=type(exc).__name__,
             )
             await update.message.reply_text(
                 "Export PARTIAL: the export did not complete.\n"
                 + "".join(
                     f"Delivered: {d[1]} ({d[2]})\n" for d in delivered)
-                + f"NOT delivered: {missing[0]} ({missing[1]})\n"
-                + "Use /export db again after the cooldown to retry. "
-                "See the server log."
+                + f"{missing[0]} ({missing[1]}) may not have been "
+                "delivered: the upload failed or timed out, so check "
+                "this chat before retrying.\n"
+                + "If it is missing, use /export db again after the "
+                "cooldown. See the server log."
             )
 
         elif isinstance(exc, export_service.ExportError):

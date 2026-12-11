@@ -61,6 +61,17 @@ Every export writes lines to the server log (never to Telegram):
     EXPORT_AUDIT ts=<UTC ISO> event=success outcome=delivered kind=... signals=N events=N counts_verified=True|False
     EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=refused   kind=... reason="<fixed message>"
     EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=error     kind=... error_type=<ExceptionClass>
+    EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=partial   kind=csv+sqlite delivered=csv_zip delivery_unconfirmed=sqlite_copy error_type=<ExceptionClass>
+
+## Partial delivery
+
+If the CSV zip reached Telegram but the second file (`/export db`) failed, the
+admin gets an "Export PARTIAL" message that names the delivered file and says
+that the SQLite copy **may not have been delivered** (an upload that raised,
+for example on a timeout, can still have arrived; check the chat before
+retrying). The audit line is `outcome=partial` with `delivered=csv_zip` (confirmed:
+the upload call returned) and `delivery_unconfirmed=sqlite_copy`. A partial
+delivery is never logged as `success` or `delivered`.
 
 Never logged: Telegram ids, tokens, environment values, file paths, exception
 messages or tracebacks for unexpected errors (only the class name). Requests
