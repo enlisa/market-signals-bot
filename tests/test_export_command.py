@@ -403,3 +403,267 @@ def test_other_commands_and_signal_logic_are_untouched():
     for name in ("signal_engine.py", "forex_signal_engine.py",
                  "signal_tracker.py", "notifications.py", "config.py"):
         assert "export_service" not in Path(name).read_text()
+
+
+# ---------------------------------------------------------------------
+# Improvement 1: audit logging
+# ---------------------------------------------------------------------
+
+import logging
+import re
+import threading
+
+AUDIT_TS = re.compile(r"ts=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00")
+
+
+def audit_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "EXPORT_AUDIT" in r.getMessage()]
+
+
+def assert_clean(text, tmp_db):
+    assert not re.search(rf"\b{ADMIN}\b", text)
+    for needle in (TOKEN, "AAFakeToken", str(tmp_db), "777001",
+                   "Traceback", "TELEGRAM_BOT_TOKEN"):
+        assert needle not in text, needle
+
+
+def test_audit_log_start_and_success(bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx("db")))
+    lines = audit_lines(caplog)
+    assert len(lines) == 2
+    assert "event=start outcome=started kind=csv+sqlite" in lines[0]
+    assert "event=success outcome=delivered kind=csv+sqlite" in lines[1]
+    assert "signals=3 events=4 counts_verified=True" in lines[1]
+    assert all(AUDIT_TS.search(line) for line in lines)
+    assert_clean("\n".join(r.getMessage() for r in caplog.records)
+                 + "\n".join(str(r.exc_text) for r in caplog.records),
+                 tmp_db)
+
+
+def test_audit_log_csv_only_marks_counts_not_applicable(
+        bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx()))
+    lines = audit_lines(caplog)
+    assert "kind=csv " in lines[1] + " " and "counts_verified=False" in \
+        lines[1]
+
+
+def test_audit_log_failure_is_logged_with_a_safe_reason(
+        bot, tmp_db, caplog):
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx()))               # no database
+    lines = audit_lines(caplog)
+    assert len(lines) == 2 and "event=start" in lines[0]
+    assert "event=failure outcome=refused" in lines[1]
+    assert 'reason="The database file was not found."' in lines[1]
+    assert AUDIT_TS.search(lines[1])
+    assert_clean("\n".join(r.getMessage() for r in caplog.records), tmp_db)
+
+
+def test_audit_log_unexpected_error_logs_only_the_class(
+        bot, tmp_db, caplog, monkeypatch):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+
+    def boom(*a, **k):
+        raise RuntimeError(f"secret {TOKEN} {tmp_db} 777001")
+
+    monkeypatch.setattr(export_service, "export_signals_zip", boom)
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx()))
+    lines = audit_lines(caplog)
+    assert "event=failure outcome=error" in lines[1]
+    assert "error_type=RuntimeError" in lines[1]
+    assert all(r.exc_info is None for r in caplog.records)
+    everything = "\n".join(r.getMessage() for r in caplog.records)
+    assert_clean(everything, tmp_db)
+    assert "secret" not in everything
+
+
+def test_audit_log_covers_a_delivery_failure(bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+
+    async def broken(document, filename=None, caption=None, **kw):
+        raise ConnectionError(f"telegram down {TOKEN}")
+
+    msg.reply_document = broken
+    run(bot.export_command(update, ctx()))
+    lines = audit_lines(caplog)
+    assert "event=failure outcome=error" in lines[-1]
+    assert "error_type=ConnectionError" in lines[-1]
+    assert not any(l for l in lines if "event=success" in l)
+    assert_clean("\n".join(r.getMessage() for r in caplog.records), tmp_db)
+
+
+def test_refused_requests_are_not_audited_as_exports(bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update(user_id=7)
+    run(bot.export_command(update, ctx()))
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx("bogus")))
+    assert audit_lines(caplog) == []
+
+
+# ---------------------------------------------------------------------
+# Improvement 2: row counts of every table verified before delivery
+# ---------------------------------------------------------------------
+
+def test_copy_counts_every_table_and_expects_personal_tables_empty(
+        tmp_db, tmp_path):
+    legacy_db(tmp_db)
+    result = export_service.export_sqlite_copy(tmp_db, tmp_path)
+    assert result["counts_verified"] is True
+    assert result["source_counts"] == {
+        "signal_events": 4, "subscribers": 3, "tracked_signals": 3}
+    assert result["copy_counts"] == {
+        "signal_events": 4, "subscribers": 0, "tracked_signals": 3}
+    assert result["rows"] == {"tracked_signals": 3, "signal_events": 4}
+    assert export_service.expected_copy_counts(
+        {"a": 5, "subscribers": 9, "user_activity": 2}) == {
+        "a": 5, "subscribers": 0, "user_activity": 0}
+
+
+def tamper_second_count(monkeypatch, change):
+    real = export_service._row_counts
+    calls = []
+
+    def wrapper(conn):
+        counts = real(conn)
+        calls.append(1)
+
+        if len(calls) == 2:                  # the second call is the copy
+            change(counts)
+
+        return counts
+
+    monkeypatch.setattr(export_service, "_row_counts", wrapper)
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: c.update(tracked_signals=c["tracked_signals"] + 1),
+    lambda c: c.update(signal_events=c["signal_events"] - 1),
+    lambda c: c.update(subscribers=1),
+    lambda c: c.pop("signal_events"),
+    lambda c: c.update(extra_table=0),
+])
+def test_any_count_mismatch_fails_safely_and_leaves_no_file(
+        tmp_db, tmp_path, monkeypatch, change):
+    legacy_db(tmp_db)
+    out = tmp_path / "out"
+    out.mkdir()
+    tamper_second_count(monkeypatch, change)
+
+    with pytest.raises(export_service.ExportError,
+                       match="does not match the source row counts"):
+        export_service.export_sqlite_copy(tmp_db, out)
+
+    assert list(out.iterdir()) == []
+
+
+def test_mismatch_sends_nothing_at_all_and_is_audited(
+        bot, tmp_db, monkeypatch, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    tamper_second_count(monkeypatch,
+                        lambda c: c.update(tracked_signals=0))
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx("db")))
+    assert sent == []                                # not even the CSV zip
+    assert "does not match the source row counts" in \
+        msg.reply_text.call_args[0][0]
+    lines = audit_lines(caplog)
+    assert "event=failure outcome=refused" in lines[-1]
+    assert "event=success" not in "".join(lines)
+    assert bot._export_state["busy"] is False
+
+
+def test_live_writes_during_the_copy_never_cause_a_false_mismatch(
+        tmp_db, tmp_path):
+    db.ensure_ready()
+    con = db.connect()
+    con.execute("ALTER TABLE signal_events ADD COLUMN event_price REAL")
+    con.execute("INSERT INTO subscribers (chat_id, created_at) "
+                "VALUES (1, 'x')")
+    con.close()
+    stop = threading.Event()
+    errors = []
+
+    def writer():
+        c = db.connect()
+        n = 0
+
+        while not stop.is_set():
+            n += 1
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                c.execute(
+                    "INSERT INTO tracked_signals (signal_key, symbol, "
+                    "market, direction, entry, stop_loss, tp1, tp2, tp3, "
+                    "signal_time, status, created_at) VALUES "
+                    "(?, 'ETHUSDT','CRYPTO','LONG',1,0.5,2,3,4,'t',"
+                    "'CLOSED','t')", (f"w{n}",))
+                c.execute(
+                    "INSERT INTO signal_events (signal_id, event_type, "
+                    "event_time, price, event_price) VALUES ("
+                    "(SELECT MAX(id) FROM tracked_signals),'ENTRY','t',1,1)")
+                c.execute("COMMIT")
+            except Exception as exc:                  # pragma: no cover
+                errors.append(repr(exc))
+
+        c.close()
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+
+    try:
+        for _ in range(6):
+            result = export_service.export_sqlite_copy(tmp_db, tmp_path)
+            assert result["counts_verified"] is True
+            assert result["copy_counts"]["subscribers"] == 0
+            assert result["source_counts"]["subscribers"] == 1
+    finally:
+        stop.set()
+        thread.join()
+
+    assert errors == []
+
+
+# ---------------------------------------------------------------------
+# Improvement 3: the SQLite copy is NOT a restore backup (documented)
+# ---------------------------------------------------------------------
+
+def test_warning_is_in_usage_caption_manifest_and_docs(bot, tmp_db):
+    from pathlib import Path
+    legacy_db(tmp_db)
+    assert "NOT a restore backup" in bot.EXPORT_USAGE
+    assert "excludes subscribers and user_activity" in bot.EXPORT_USAGE
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx("db")))
+    caption = sent[1]["caption"]
+    assert "NOT a restore backup" in caption
+    assert "subscribers" in caption and "user_activity" in caption
+    manifest = json.loads(zip_members(sent[0]["data"])["manifest.json"])
+    assert any("NOT a restore backup" in n for n in manifest["notes"])
+    doc = Path("docs/EXPORT_COMMAND.md").read_text()
+    assert "WARNING: the SQLite copy is NOT a restore backup" in doc
+    assert "excludes the contents of `subscribers` and" in doc
+    assert "`user_activity`" in doc
+    assert "python db.py --backup" in doc
+
+
+def test_unknown_argument_usage_carries_the_warning(bot, tmp_db):
+    legacy_db(tmp_db)
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx("zzz")))
+    assert "NOT a restore backup" in msg.reply_text.call_args[0][0]

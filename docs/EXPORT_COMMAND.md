@@ -37,6 +37,35 @@ upload limit (45 MB used); larger files are refused with a message.
 * The SQLite copy is made with SQLite's online backup API, integrity-checked,
   and has the subscriber and user-activity tables EMPTIED IN THE COPY ONLY (they
   hold Telegram ids). The live database is untouched.
+* Before anything is sent, the row count of EVERY table in the copy is compared
+  with the source (counted in the same read transaction as the copy, so live
+  writes cannot cause a false alarm). `subscribers` and `user_activity` must be
+  empty in the copy, every other table must match exactly. On any mismatch
+  nothing is sent (not even the CSV zip) and the admin sees "Export failed".
+
+## WARNING: the SQLite copy is NOT a restore backup
+
+The exported SQLite database **excludes the contents of `subscribers` and
+`user_activity`** (both are emptied in the copy). It is meant for analysis
+(`shadow_validate.py`, audits), **not** for restoring production. Restoring it
+would delete every subscriber, so nobody would receive signals, and would reset
+the user statistics shown by `/users`. For disaster recovery use the verified
+full backup of `python db.py --backup` or the Railway volume backup instead.
+The bot repeats this warning in the usage text and in the caption of the file.
+
+## Audit log
+
+Every export writes lines to the server log (never to Telegram):
+
+    EXPORT_AUDIT ts=<UTC ISO> event=start   outcome=started   kind=csv|csv+sqlite
+    EXPORT_AUDIT ts=<UTC ISO> event=success outcome=delivered kind=... signals=N events=N counts_verified=True|False
+    EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=refused   kind=... reason="<fixed message>"
+    EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=error     kind=... error_type=<ExceptionClass>
+
+Never logged: Telegram ids, tokens, environment values, file paths, exception
+messages or tracebacks for unexpected errors (only the class name). Requests
+from non-admins, usage errors, cool-down and "already running" replies are not
+export attempts and are not audit-logged.
 
 No token, environment variable, path or Telegram id is included in any file or
 message. Errors shown to the admin are generic; details go to the server log

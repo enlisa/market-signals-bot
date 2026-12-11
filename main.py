@@ -1072,12 +1072,32 @@ EXPORT_COOLDOWN_SECONDS = 60
 EXPORT_USAGE = (
     "Usage:\n"
     "/export - CSV export of the signal history (zip)\n"
-    "/export db - the same plus a SQLite copy (subscriber and user "
-    "tables emptied in the copy)"
+    "/export db - the same plus a SQLite copy for analysis. The copy "
+    "excludes subscribers and user_activity and is NOT a restore backup."
+)
+SQLITE_COPY_CAPTION = (
+    "SQLite copy (gzip) for analysis. NOT a restore backup: subscribers "
+    "and user_activity are emptied in this copy only. Row counts of all "
+    "tables were verified against the source."
 )
 
 _export_state = {"last": {}, "busy": False}
 _export_clock = time.monotonic
+
+
+def export_audit(event, outcome, level=logging.INFO, **fields):
+    """
+    One audit line per export stage (start / success / failure) with a UTC
+    timestamp and the outcome. Only fixed, non-sensitive fields are ever
+    passed: never Telegram ids, tokens, paths or exception messages.
+    """
+    extra = "".join(f" {k}={v}" for k, v in fields.items())
+    logger.log(
+        level,
+        "EXPORT_AUDIT ts=%s event=%s outcome=%s%s",
+        datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        event, outcome, extra,
+    )
 
 
 async def export_command(
@@ -1118,6 +1138,8 @@ async def export_command(
 
     _export_state["busy"] = True
     _export_state["last"][user_id] = now
+    kind = "csv+sqlite" if arguments else "csv"
+    export_audit("start", "started", kind=kind)
 
     try:
         await update.message.reply_text("Preparing the export...")
@@ -1158,24 +1180,28 @@ async def export_command(
                         document=handle,
                         filename=copy["path"].name,
                         caption=(
-                            "SQLite copy (gzip). Subscriber and user "
-                            "tables are emptied in this copy only. "
+                            f"{SQLITE_COPY_CAPTION} "
                             f"sha256 {copy['sha256'][:16]}..."
                         ),
                     )
 
-        logger.info(
-            "Admin export done: signals=%s events=%s sqlite_copy=%s",
-            rows["tracked_signals"], rows["signal_events"],
-            bool(arguments),
+        export_audit(
+            "success", "delivered", kind=kind,
+            signals=rows["tracked_signals"],
+            events=rows["signal_events"],
+            counts_verified=("db" in result),
         )
 
     except export_service.ExportError as exc:
-        logger.warning("Admin export refused: %s", exc)
+        # ExportError messages are fixed, safe strings (no paths or ids).
+        export_audit("failure", "refused", level=logging.WARNING,
+                     kind=kind, reason=f'"{exc}"')
         await update.message.reply_text(f"Export failed: {exc}")
 
-    except Exception:
-        logger.exception("Admin export failed")
+    except Exception as exc:
+        # Only the exception class: its message could hold anything.
+        export_audit("failure", "error", level=logging.ERROR, kind=kind,
+                     error_type=type(exc).__name__)
         await update.message.reply_text(
             "Export failed. See the server log.")
 

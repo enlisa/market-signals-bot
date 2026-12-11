@@ -11,7 +11,9 @@ the live database:
     legacy `event_price` (NULL becomes an empty CSV cell);
   * the optional SQLite copy is made with SQLite's online backup API into a
     temporary folder; personal tables (subscribers, user_activity) are
-    emptied in the COPY only, never in the source.
+    emptied in the COPY only, never in the source, and every table's row
+    count is verified against the source before delivery. The copy is
+    NOT a full production restore backup.
 
 No token, environment variable or file path is written to any output.
 """
@@ -172,6 +174,8 @@ def export_signals_zip(db_path, dest_dir, now=None):
             "Every column found in the database is exported unchanged.",
             "NULL values are written as empty cells.",
             "Subscriber and user tables are not included.",
+            "This export is NOT a restore backup of the production "
+            "database.",
             "Paper trading data only.",
         ],
     }
@@ -217,71 +221,106 @@ def verify_zip(path, manifest):
                 raise ExportError("Export verification failed (rows).")
 
 
+def _row_counts(conn):
+    """Row count of every table (sqlite_* internals excluded)."""
+    return {
+        table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+        for table in sorted(_tables(conn))
+        if not table.startswith("sqlite_")
+    }
+
+
+def expected_copy_counts(source_counts):
+    """Source counts, with the personal tables expected to be emptied."""
+    return {
+        table: (0 if table in PRIVATE_TABLES else count)
+        for table, count in source_counts.items()
+    }
+
+
 def export_sqlite_copy(db_path, dest_dir, now=None):
     """
     Consistent copy via the online backup API, gzip-compressed. Personal
-    tables are emptied in the COPY only. The copy is integrity-checked.
+    tables are emptied in the COPY only. The copy is integrity-checked and
+    EVERY table's row count is compared with the source, counted inside the
+    same read transaction as the backup (so concurrent writes cannot cause
+    a false mismatch). Any difference raises ExportError and no file is
+    returned.
+
+    THE COPY IS NOT A RESTORE BACKUP: subscribers and user_activity are
+    emptied in it.
     """
     now = now or datetime.now(timezone.utc)
     dest_dir = Path(dest_dir)
     plain = dest_dir / f"marketscope-backup-{_stamp(now)}.db"
+    compressed = Path(str(plain) + ".gz")
     source = open_readonly(db_path)
     target = sqlite3.connect(str(plain))
 
     try:
-        source.backup(target)             # one step: consistent snapshot
-        source_columns = {
-            t: _columns(source, t) for t in _tables(source)
-            if not t.startswith("sqlite_")}
-    except sqlite3.Error:
-        target.close()
+        try:
+            source.execute("BEGIN")       # snapshot shared by count + copy
+            source_counts = _row_counts(source)
+            source_columns = {
+                t: _columns(source, t) for t in source_counts}
+            source.backup(target)         # one step, same snapshot
+            source.execute("COMMIT")
+        except sqlite3.Error:
+            target.close()
+            plain.unlink(missing_ok=True)
+            raise ExportError("The database copy could not be created.") \
+                from None
+        finally:
+            source.close()
+
+        try:
+            target.isolation_level = None
+            tables = _tables(target)
+            scrubbed = []
+
+            for table in PRIVATE_TABLES:
+                if table in tables:
+                    target.execute(f"DELETE FROM {table}")
+                    scrubbed.append(table)
+
+            target.execute("VACUUM")
+            integrity = target.execute(
+                "PRAGMA integrity_check").fetchone()[0]
+
+            if integrity != "ok":
+                raise ExportError("The database copy failed its "
+                                  "integrity check.")
+
+            for table in EXPORT_TABLES:
+                if _columns(target, table) != source_columns.get(table):
+                    raise ExportError("The database copy lost columns.")
+
+            copy_counts = _row_counts(target)
+
+            if copy_counts != expected_copy_counts(source_counts):
+                raise ExportError(
+                    "The database copy does not match the source row "
+                    "counts; nothing was sent.")
+        finally:
+            target.close()
+
+        with open(plain, "rb") as src, gzip.open(compressed, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+
+        if compressed.stat().st_size > MAX_UPLOAD_BYTES:
+            raise ExportError("The database copy is larger than "
+                              "Telegram's upload limit.")
+    except BaseException:
+        compressed.unlink(missing_ok=True)
+        raise
+    finally:
         plain.unlink(missing_ok=True)
-        raise ExportError("The database copy could not be created.") \
-            from None
-    finally:
-        source.close()
-
-    try:
-        target.isolation_level = None
-        tables = _tables(target)
-        scrubbed = []
-
-        for table in PRIVATE_TABLES:
-            if table in tables:
-                target.execute(f"DELETE FROM {table}")
-                scrubbed.append(table)
-
-        target.execute("VACUUM")
-        integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
-
-        if integrity != "ok":
-            raise ExportError("The database copy failed its integrity "
-                              "check.")
-
-        for table in EXPORT_TABLES:
-            if _columns(target, table) != source_columns.get(table):
-                raise ExportError("The database copy lost columns.")
-
-        counts = {t: target.execute(
-            f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-            for t in EXPORT_TABLES}
-    finally:
-        target.close()
-
-    compressed = Path(str(plain) + ".gz")
-
-    with open(plain, "rb") as src, gzip.open(compressed, "wb") as dst:
-        shutil.copyfileobj(src, dst)
-
-    plain.unlink()
-
-    if compressed.stat().st_size > MAX_UPLOAD_BYTES:
-        compressed.unlink()
-        raise ExportError("The database copy is larger than Telegram's "
-                          "upload limit.")
 
     return {
         "path": compressed, "bytes": compressed.stat().st_size,
-        "sha256": _sha256_file(compressed), "rows": counts,
+        "sha256": _sha256_file(compressed),
+        "rows": {t: copy_counts[t] for t in EXPORT_TABLES},
+        "source_counts": source_counts, "copy_counts": copy_counts,
+        "counts_verified": True,
         "emptied_in_copy_only": scrubbed,
     }
