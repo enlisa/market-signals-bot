@@ -43,6 +43,10 @@ def no_real_sleep(monkeypatch):
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
+        "shadow: run with the shadow ledger enabled (writes to a temp DB).",
+    )
+    config.addinivalue_line(
+        "markers",
         "pending_model: run with ENTRY_MODEL=PENDING (the production "
         "default). All other tests run with IMMEDIATE so older tests keep "
         "their original fill assumptions.",
@@ -57,3 +61,13 @@ def entry_model(request, monkeypatch):
     monkeypatch.setattr(
         config, "ENTRY_MODEL", "PENDING" if pending else "IMMEDIATE"
     )
+
+
+@pytest.fixture(autouse=True)
+def shadow_mode(request, monkeypatch):
+    """The shadow ledger writes to the database, so it is off for every
+    test except those marked `shadow`."""
+    import config
+
+    enabled = request.node.get_closest_marker("shadow") is not None
+    monkeypatch.setattr(config, "SHADOW_ENABLED", enabled)

@@ -12,6 +12,7 @@ from forex_data import (
 )
 
 from indicators import calculate_indicators
+import shadow_ledger
 
 
 logger = logging.getLogger("MarketScope.Forex")
@@ -698,6 +699,19 @@ def analyze_forex_symbol(symbol):
         )
 
         score = quality["score"]
+
+        # Shadow research only (see signal_engine.py).
+        shadow_ledger.observe_candidate(
+            market="FOREX",
+            symbol=symbol,
+            direction=direction,
+            price=price,
+            atr=atr,
+            quality=quality,
+            frames={"15m": df_15m, "5m": df_5m, "1m": df_1m},
+            candle_time=pd.Timestamp(latest_1m["open_time"]).isoformat(),
+            min_score=MIN_SCORE,
+        )
 
         logger.info(
             "%s %s quality score: %s/100",
