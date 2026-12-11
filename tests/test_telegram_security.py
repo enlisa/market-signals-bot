@@ -24,7 +24,7 @@ STUBS = ROOT / "tests" / "stubs"
 TOKEN = "123456789:AAFakeTokenValueForTestsOnly_abcdefghijk"
 
 COMMANDS = {"start", "status", "scan", "scanforex", "testforex", "users",
-            "performance"}
+            "performance", "performance4h"}
 
 
 @pytest.fixture
@@ -642,6 +642,16 @@ def test_environment_variable_names_are_backward_compatible():
         "MANUAL_SCAN_COOLDOWN_SECONDS", "BACKTEST_DAYS",
         "ENTRY_MODEL", "ENTRY_VALIDITY_MINUTES_CRYPTO",
         "ENTRY_VALIDITY_MINUTES_FOREX",
+        # selective filters and score model (all optional, safe defaults)
+        "SCORE_MODEL", "SELECTIVE_FILTERS", "MAX_EXTENSION_ATR",
+        "MIN_TREND_SEPARATION_ATR", "MIN_VOLUME_RATIO_CRYPTO",
+        "REVERSAL_LOCKOUT_MINUTES", "REPEAT_LEVEL_MINUTES",
+        "REPEAT_LEVEL_RISK_MULTIPLE",
+        # separate 4H PAPER strategy (disabled unless FOURH_ENABLED)
+        "FOURH_ENABLED", "FOURH_CANDLE_LIMIT", "FOURH_MAX_HOLD_CANDLES",
+        "FOURH_COOLDOWN_CANDLES", "FOURH_MAX_OPEN_PER_MARKET",
+        "FOURH_CRYPTO_FEE_RATE", "FOURH_CRYPTO_SLIPPAGE_RATE",
+        "FOURH_FOREX_SPREAD_PIPS", "FOURH_FOREX_SLIPPAGE_PIPS",
     }
 
     assert existing <= names

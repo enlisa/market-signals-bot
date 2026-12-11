@@ -7,6 +7,7 @@ import pandas as pd
 import config
 from market_data import get_market_data
 from indicators import calculate_indicators
+import signal_filters
 
 
 logger = logging.getLogger("MarketScope.Crypto")
@@ -181,7 +182,7 @@ def valid_indicator_values(row, columns):
 # QUALITY SCORE
 # =========================================================
 
-def calculate_signal_score(
+def calculate_signal_score_legacy(
     direction,
     data_15m,
     data_5m,
@@ -389,6 +390,176 @@ def calculate_signal_score(
 
 
 # =========================================================
+# QUALITY SCORE v2 (independent confirmations)
+# =========================================================
+#
+# The legacy score awarded points for facts the entry gate already
+# guarantees (15m/5m trend, price above EMA20, RSI range) and for
+# correlated readings of one idea (trend stack, close above EMA20 and the
+# EMA20 slope are all "trend"). A signal that reached the scorer therefore
+# started with roughly 55 of 100 points, and the absolute-ATR band was
+# nearly always full, so scores clustered near the top and the threshold
+# of 80 removed almost nothing.
+#
+# v2 scores only information the gate does NOT already decide, one point
+# source per independent family:
+#   trend strength   how far the 15m EMA stack has opened (ATR units)
+#   entry location   distance from EMA20 (pullback vs chasing)
+#   momentum         RSI position and 3-bar RSI direction
+#   volume           relative volume (crypto only)
+#   volatility       ATR against its own recent median (regime)
+#
+# Round-trip fees are deliberately NOT part of the score. A cost is not
+# evidence that a setup is good, and mixing it in would silently turn the
+# score into a near-switch for 1m Crypto (the stop is only ~0.1-0.2% of
+# price against 0.2% round-trip fees). Costs are reported with every
+# signal (fee_r) and controlled by the separate, explicit
+# MAX_COST_TO_RISK setting, which stays disabled until you decide to
+# enable it.
+#
+# The result ranks setup quality. It is NOT a probability of profit.
+
+def _band(value, bands):
+    """bands: iterable of (minimum, points) sorted by minimum descending."""
+    for minimum, points in bands:
+        if value >= minimum:
+            return points
+
+    return 0
+
+
+def _volatility_regime_points(atr_ratio, full):
+    if 0.8 <= atr_ratio <= 1.6:
+        return full
+
+    if 0.6 <= atr_ratio < 0.8 or 1.6 < atr_ratio <= 2.2:
+        return int(round(full * 0.55))
+
+    return 0
+
+
+def calculate_signal_score_v2(
+    direction,
+    data_15m,
+    data_5m,
+    data_1m,
+):
+    latest_15m = data_15m.iloc[-1]
+    latest_1m = data_1m.iloc[-1]
+
+    if len(data_1m) < 60:
+        raise ValueError("Not enough 1m candles for scoring")
+
+    if not valid_indicator_values(
+        latest_15m,
+        ["close", "ema20", "ema50", "atr14", "trend"],
+    ):
+        raise ValueError("Invalid 15m indicators")
+
+    if not valid_indicator_values(
+        latest_1m,
+        ["close", "ema20", "rsi14", "atr14", "volume_ratio"],
+    ):
+        raise ValueError("Invalid 1m indicators")
+
+    price = float(latest_1m["close"])
+    atr = float(latest_1m["atr14"])
+
+    if price <= 0 or atr <= 0:
+        raise ValueError("Invalid price or ATR")
+
+    long_side = direction == "LONG"
+    breakdown = {}
+
+    # 1. TREND STRENGTH: 25
+    separation = signal_filters.trend_separation_atr(
+        latest_15m["ema20"],
+        latest_15m["ema50"],
+        float(latest_15m["atr14"]),
+    )
+    breakdown["trend_strength"] = _band(
+        separation or 0.0,
+        ((2.0, 25), (1.5, 20), (1.0, 15), (0.5, 8)),
+    )
+
+    # 2. ENTRY LOCATION: 25 (nearer EMA20 = better; chasing = 0)
+    extension = signal_filters.extension_atr(
+        price, latest_1m["ema20"], atr
+    )
+    if extension is None or extension > 1.5:
+        location = 0
+    elif extension <= 0.5:
+        location = 25
+    elif extension <= 1.0:
+        location = 17
+    else:
+        location = 9
+    breakdown["entry_location"] = location
+
+    # 3. MOMENTUM: 15 (RSI zone + 3-bar RSI direction)
+    rsi = float(latest_1m["rsi14"])
+    rsi_change = rsi - float(data_1m["rsi14"].iloc[-4])
+    momentum = 0
+    if long_side:
+        momentum += 8 if 52 <= rsi <= 65 else 0
+        momentum += 7 if rsi_change > 0 else 0
+    else:
+        momentum += 8 if 35 <= rsi <= 48 else 0
+        momentum += 7 if rsi_change < 0 else 0
+    breakdown["momentum"] = momentum
+
+    # 4. VOLUME: 20
+    volume_ratio = float(latest_1m["volume_ratio"])
+    breakdown["volume"] = _band(
+        volume_ratio,
+        ((2.0, 20), (1.5, 16), (1.2, 11), (1.0, 6)),
+    )
+
+    # 5. VOLATILITY REGIME: 15
+    atr_history = pd.to_numeric(
+        data_1m["atr14"], errors="coerce"
+    ).dropna()
+    atr_median = float(atr_history.tail(50).median())
+    atr_percent = atr / price * 100
+    if pd.isna(atr_median) or atr_median <= 0:
+        raise ValueError("Invalid ATR median")
+    atr_ratio = atr / atr_median
+    if 0.01 <= atr_percent <= 5.0:
+        breakdown["volatility"] = _volatility_regime_points(
+            atr_ratio, 15
+        )
+    else:
+        breakdown["volatility"] = 0
+
+    # Informational only (not scored): round-trip fees in R.
+    risk = atr * ATR_MULTIPLIER
+    fee_r = 2 * config.CRYPTO_FEE_RATE * price / risk
+
+    return {
+        "score": int(sum(breakdown.values())),
+        "score_breakdown": breakdown,
+        "score_model": "v2",
+        "volume_ratio": round(volume_ratio, 3),
+        "atr_percent": round(atr_percent, 5),
+        "fee_r": round(fee_r, 3),
+    }
+
+
+def calculate_signal_score(direction, data_15m, data_5m, data_1m):
+    """Dispatch on config.SCORE_MODEL ("v2" default, "legacy" rollback)."""
+    if config.SCORE_MODEL == "legacy":
+        result = calculate_signal_score_legacy(
+            direction, data_15m, data_5m, data_1m
+        )
+        result["score_model"] = "legacy"
+        return result
+
+    return calculate_signal_score_v2(
+        direction, data_15m, data_5m, data_1m
+    )
+
+
+# =========================================================
 # SYMBOL ANALYSIS
 # =========================================================
 
@@ -469,6 +640,29 @@ def analyze_symbol(symbol):
         if direction is None:
             return None
 
+        if config.SELECTIVE_FILTERS:
+            ok, reason = signal_filters.selective_gate(
+                price=price,
+                ema20_1m=ema20,
+                atr_1m=atr,
+                ema20_15m=latest_15m["ema20"],
+                ema50_15m=latest_15m["ema50"],
+                atr_15m=float(latest_15m["atr14"]),
+                volume_ratio=float(latest_1m["volume_ratio"])
+                if not pd.isna(latest_1m["volume_ratio"])
+                else None,
+                market="CRYPTO",
+            )
+
+            if not ok:
+                logger.info(
+                    "%s %s rejected by selective gate: %s",
+                    symbol,
+                    direction,
+                    reason,
+                )
+                return None
+
         quality = calculate_signal_score(
             direction,
             data_15m,
@@ -533,6 +727,7 @@ def analyze_symbol(symbol):
             "atr": round(atr, 8),
             "quality_score": score,
             "score_breakdown": quality["score_breakdown"],
+            "score_model": quality.get("score_model"),
             "volume_ratio": quality["volume_ratio"],
             "atr_percent": quality["atr_percent"],
             "trend_5m": direction_5m,
@@ -568,6 +763,19 @@ def scan_market():
 
         if signal:
             signals.append(signal)
+
+    # BTC/ETH/SOL move together: keep the best signal per direction.
+    signals, dropped = signal_filters.select_uncorrelated(
+        signals, "CRYPTO"
+    )
+
+    for signal, reason in dropped:
+        logger.info(
+            "%s %s dropped in scan: %s",
+            signal["symbol"],
+            signal["direction"],
+            reason,
+        )
 
     return signals
 

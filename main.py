@@ -37,6 +37,8 @@ from forex_signal_engine import scan_forex_market
 from market_data import get_market_data, get_book_ticker
 from forex_data import get_forex_data
 
+import fourh_jobs
+
 from signal_tracker import (
     DB_PATH,
     SignalRejected,
@@ -998,6 +1000,12 @@ async def start_command(
         else ""
     )
 
+    fourh_line = (
+        "/performance4h - 4H paper strategy statistics (separate)\n"
+        if config.FOURH_ENABLED
+        else ""
+    )
+
     await update.message.reply_text(
         "Welcome to MarketScope.\n\n"
         "Crypto and Forex market analysis.\n"
@@ -1008,6 +1016,7 @@ async def start_command(
         "/scanforex - Scan Forex now\n"
         "/testforex - Test Forex data connection\n"
         "/performance - Signal tracking statistics\n"
+        f"{fourh_line}"
         f"{restricted}\n"
         "Crypto uses simulated Binance bid/ask entries.\n"
         "Forex uses last closed 1m candle reference entries.\n"
@@ -1281,6 +1290,67 @@ async def performance_command(
 
 
 # =========================================================
+# 4H PAPER STRATEGY (separate; only scheduled when FOURH_ENABLED)
+# =========================================================
+
+FOURH_JOB_INTERVAL = 900
+
+
+async def fourh_scan_job(context):
+
+    for market in ("CRYPTO", "FOREX"):
+        if market == "FOREX" and not TWELVE_DATA_API_KEY:
+            continue
+
+        try:
+            signals = await asyncio.to_thread(
+                fourh_jobs.scan_sync, market
+            )
+
+            for signal in signals:
+                await broadcast(
+                    context.application,
+                    fourh_jobs.format_signal(signal),
+                )
+
+        except Exception:
+            logger.exception("4H %s scan job failed", market)
+
+
+async def fourh_monitor_job(context):
+
+    try:
+        events = await asyncio.to_thread(fourh_jobs.monitor_sync)
+
+        for event in events:
+            await broadcast(
+                context.application,
+                fourh_jobs.format_event(event),
+            )
+
+    except Exception:
+        logger.exception("4H monitor job failed")
+
+
+async def performance4h_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+
+    try:
+        perf = await asyncio.to_thread(fourh_jobs.store.get_performance)
+
+        await reply_html(update, fourh_jobs.format_performance(perf))
+
+    except Exception:
+        logger.exception("4H performance command failed")
+
+        await update.message.reply_text(
+            "Could not load 4H performance statistics."
+        )
+
+
+# =========================================================
 # ERROR HANDLER
 # =========================================================
 
@@ -1396,6 +1466,12 @@ def main():
         CommandHandler("users", track_activity(users_command))
     )
 
+    application.add_handler(
+        CommandHandler(
+            "performance4h", track_activity(performance4h_command)
+        )
+    )
+
     application.add_error_handler(error_handler)
 
     job_kwargs = {"max_instances": 1, "coalesce": True}
@@ -1431,6 +1507,23 @@ def main():
         name="forex_monitor",
         job_kwargs=dict(job_kwargs),
     )
+
+    if config.FOURH_ENABLED:
+        application.job_queue.run_repeating(
+            fourh_scan_job,
+            interval=FOURH_JOB_INTERVAL,
+            first=60,
+            name="fourh_scan",
+            job_kwargs=dict(job_kwargs),
+        )
+        application.job_queue.run_repeating(
+            fourh_monitor_job,
+            interval=FOURH_JOB_INTERVAL,
+            first=120,
+            name="fourh_monitor",
+            job_kwargs=dict(job_kwargs),
+        )
+        logger.info("4H PAPER strategy enabled (separate records).")
 
     logger.info("MarketScope starting (PAPER TRADING ONLY)...")
     logger.info("Database path: %s", DB_PATH)

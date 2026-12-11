@@ -43,9 +43,31 @@ def no_real_sleep(monkeypatch):
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
+        "selective: run with the production defaults for selective "
+        "filters and Quality Score v2 (other tests run legacy).",
+    )
+    config.addinivalue_line(
+        "markers",
         "pending_model: run with ENTRY_MODEL=PENDING (the production "
         "default). All other tests run with IMMEDIATE so older tests keep "
         "their original fill assumptions.",
+    )
+
+
+@pytest.fixture(autouse=True)
+def selective_mode(request, monkeypatch):
+    """
+    Older tests were written for the original gates and score. They run
+    with SELECTIVE_FILTERS off and SCORE_MODEL=legacy so they keep
+    guarding that behaviour. Tests marked `selective` run the production
+    defaults (v2 score, selective gates, duplicate rules).
+    """
+    import config
+
+    selective = request.node.get_closest_marker("selective") is not None
+    monkeypatch.setattr(config, "SELECTIVE_FILTERS", selective)
+    monkeypatch.setattr(
+        config, "SCORE_MODEL", "v2" if selective else "legacy"
     )
 
 

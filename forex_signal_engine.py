@@ -12,6 +12,7 @@ from forex_data import (
 )
 
 from indicators import calculate_indicators
+import signal_filters
 
 
 logger = logging.getLogger("MarketScope.Forex")
@@ -340,7 +341,7 @@ def valid_indicator_values(row, columns):
 # FOREX QUALITY SCORE
 # =========================================================
 
-def calculate_forex_score(
+def calculate_forex_score_legacy(
     direction,
     data_1m,
     data_5m,
@@ -573,6 +574,135 @@ def calculate_forex_score(
 
 
 # =========================================================
+# FOREX QUALITY SCORE v2 (independent confirmations)
+# =========================================================
+# Same principle as the crypto v2 score (see signal_engine.py): only
+# evidence the entry gate does not already require is scored. Forex has no
+# centralized volume and no spread in the paper feed, so the 100 points
+# are: trend strength 30, entry location 25, momentum 20, volatility
+# regime 25. A ranking of setup quality, NOT a probability of profit.
+
+def _forex_regime_points(atr_ratio, full):
+    if 0.8 <= atr_ratio <= 1.6:
+        return full
+
+    if 0.6 <= atr_ratio < 0.8 or 1.6 < atr_ratio <= 2.2:
+        return int(round(full * 0.55))
+
+    return 0
+
+
+def calculate_forex_score_v2(
+    direction,
+    data_1m,
+    data_5m,
+    data_15m,
+):
+    if len(data_1m) < 60 or data_5m.empty or data_15m.empty:
+        raise ValueError("Insufficient data for Forex scoring")
+
+    latest_1m = data_1m.iloc[-1]
+    latest_15m = data_15m.iloc[-1]
+
+    if not valid_indicator_values(
+        latest_15m, ["close", "ema20", "ema50", "atr14", "trend"]
+    ):
+        raise ValueError("Invalid 15m indicators")
+
+    if not valid_indicator_values(
+        latest_1m, ["close", "ema20", "rsi14", "atr14"]
+    ):
+        raise ValueError("Invalid 1m indicators")
+
+    price = float(latest_1m["close"])
+    atr = float(latest_1m["atr14"])
+
+    if price <= 0 or atr <= 0:
+        raise ValueError("Invalid Forex price or ATR")
+
+    breakdown = {}
+
+    separation = signal_filters.trend_separation_atr(
+        latest_15m["ema20"],
+        latest_15m["ema50"],
+        float(latest_15m["atr14"]),
+    ) or 0.0
+
+    if separation >= 2.0:
+        breakdown["trend_strength"] = 30
+    elif separation >= 1.5:
+        breakdown["trend_strength"] = 24
+    elif separation >= 1.0:
+        breakdown["trend_strength"] = 18
+    elif separation >= 0.5:
+        breakdown["trend_strength"] = 10
+    else:
+        breakdown["trend_strength"] = 0
+
+    extension = signal_filters.extension_atr(
+        price, latest_1m["ema20"], atr
+    )
+
+    if extension is None or extension > 1.5:
+        breakdown["entry_location"] = 0
+    elif extension <= 0.5:
+        breakdown["entry_location"] = 25
+    elif extension <= 1.0:
+        breakdown["entry_location"] = 17
+    else:
+        breakdown["entry_location"] = 9
+
+    rsi = float(latest_1m["rsi14"])
+
+    if not 0 <= rsi <= 100:
+        raise ValueError("Invalid Forex RSI value")
+
+    rsi_change = rsi - float(data_1m["rsi14"].iloc[-4])
+    momentum = 0
+
+    if direction == "LONG":
+        momentum += 10 if 52 <= rsi <= 65 else 0
+        momentum += 10 if rsi_change > 0 else 0
+    else:
+        momentum += 10 if 35 <= rsi <= 48 else 0
+        momentum += 10 if rsi_change < 0 else 0
+
+    breakdown["momentum"] = momentum
+
+    atr_history = pd.to_numeric(
+        data_1m["atr14"], errors="coerce"
+    ).dropna()
+    atr_median = float(atr_history.tail(50).median())
+
+    if pd.isna(atr_median) or atr_median <= 0:
+        raise ValueError("Invalid Forex ATR median")
+
+    atr_ratio = atr / atr_median
+    breakdown["volatility"] = _forex_regime_points(atr_ratio, 25)
+
+    return {
+        "score": int(sum(breakdown.values())),
+        "score_breakdown": breakdown,
+        "score_model": "v2",
+        "atr_ratio": round(atr_ratio, 3),
+    }
+
+
+def calculate_forex_score(direction, data_1m, data_5m, data_15m):
+    """Dispatch on config.SCORE_MODEL ("v2" default, "legacy" rollback)."""
+    if config.SCORE_MODEL == "legacy":
+        result = calculate_forex_score_legacy(
+            direction, data_1m, data_5m, data_15m
+        )
+        result["score_model"] = "legacy"
+        return result
+
+    return calculate_forex_score_v2(
+        direction, data_1m, data_5m, data_15m
+    )
+
+
+# =========================================================
 # ANALYZE ONE FOREX PAIR
 # =========================================================
 
@@ -690,6 +820,26 @@ def analyze_forex_symbol(symbol):
         if direction is None:
             return None
 
+        if config.SELECTIVE_FILTERS:
+            ok, reason = signal_filters.selective_gate(
+                price=price,
+                ema20_1m=ema20,
+                atr_1m=atr,
+                ema20_15m=latest_15m["ema20"],
+                ema50_15m=latest_15m["ema50"],
+                atr_15m=float(latest_15m["atr14"]),
+                market="FOREX",
+            )
+
+            if not ok:
+                logger.info(
+                    "%s %s rejected by selective gate: %s",
+                    symbol,
+                    direction,
+                    reason,
+                )
+                return None
+
         quality = calculate_forex_score(
             direction,
             df_1m,
@@ -772,6 +922,7 @@ def analyze_forex_symbol(symbol):
             "atr": round(atr, 6),
             "quality_score": score,
             "score_breakdown": quality["score_breakdown"],
+            "score_model": quality.get("score_model"),
             "atr_ratio": quality["atr_ratio"],
             "trend_5m": trend_5m,
             "trend_15m": trend_15m,
@@ -814,6 +965,20 @@ def scan_forex_market():
 
         if signal:
             signals.append(signal)
+
+    # EUR/USD, GBP/USD, EUR/GBP, EUR/CHF and USD/CHF share currency legs:
+    # keep one signal per signed currency exposure.
+    signals, dropped = signal_filters.select_uncorrelated(
+        signals, "FOREX"
+    )
+
+    for signal, reason in dropped:
+        logger.info(
+            "%s %s dropped in scan: %s",
+            signal["symbol"],
+            signal["direction"],
+            reason,
+        )
 
     return signals
 

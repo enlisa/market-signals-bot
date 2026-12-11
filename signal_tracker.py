@@ -410,6 +410,94 @@ def _cooldown_remaining(conn, market, symbol, now):
     return max(0.0, remaining)
 
 
+def _recent_conflict(conn, market, symbol, direction, entry, now):
+    """
+    Duplicate / whipsaw rules based on recently PUBLISHED signals for the
+    same market+symbol (any status, so an expired or stopped signal still
+    counts). Returns "" or a reason code.
+
+      reversal_lockout  an opposite-direction signal was published within
+                        REVERSAL_LOCKOUT_MINUTES: the market just
+                        contradicted itself, so a flip is more likely noise.
+      repeat_level      a same-direction signal was published within
+                        REPEAT_LEVEL_MINUTES and the new entry is less than
+                        REPEAT_LEVEL_RISK_MULTIPLE previous risk distances
+                        beyond the old entry: the same idea, not a new one.
+    """
+    if not config.SELECTIVE_FILTERS:
+        return ""
+
+    window = max(
+        config.REVERSAL_LOCKOUT_MINUTES, config.REPEAT_LEVEL_MINUTES
+    )
+
+    if window <= 0:
+        return ""
+
+    rows = conn.execute(
+        "SELECT direction, entry, risk_distance, stop_loss, signal_time "
+        "FROM tracked_signals "
+        "WHERE market = ? AND symbol = ? "
+        "ORDER BY id DESC LIMIT 10",
+        (market, symbol),
+    ).fetchall()
+
+    direction = str(direction).upper()
+
+    for row in rows:
+        published = _try_parse(row["signal_time"])
+
+        if published is None:
+            continue
+
+        age = (now - published).total_seconds() / 60.0
+
+        if age < 0 or age > window:
+            continue
+
+        previous_direction = str(row["direction"]).upper()
+
+        if previous_direction != direction:
+            if (
+                config.REVERSAL_LOCKOUT_MINUTES > 0
+                and age <= config.REVERSAL_LOCKOUT_MINUTES
+            ):
+                return "reversal_lockout"
+
+            continue
+
+        if (
+            config.REPEAT_LEVEL_MINUTES <= 0
+            or age > config.REPEAT_LEVEL_MINUTES
+        ):
+            continue
+
+        try:
+            old_entry = float(row["entry"])
+            risk = row["risk_distance"]
+            risk = (
+                float(risk)
+                if risk is not None and float(risk) > 0
+                else abs(old_entry - float(row["stop_loss"]))
+            )
+        except (TypeError, ValueError):
+            continue
+
+        if risk <= 0:
+            continue
+
+        progress = (
+            float(entry) - old_entry
+            if direction == "LONG"
+            else old_entry - float(entry)
+        )
+
+        if progress < config.REPEAT_LEVEL_RISK_MULTIPLE * risk:
+            return "repeat_level"
+
+    return ""
+
+
 def can_register(signal, market):
     """
     Cheap read-only pre-check used before fetching a quote. The
@@ -434,6 +522,14 @@ def can_register(signal, market):
 
         if _cooldown_remaining(conn, market, symbol, utc_now()) > 0:
             return False, "cooldown"
+
+        conflict = _recent_conflict(
+            conn, market, symbol,
+            signal.get("direction"), signal.get("entry"), utc_now(),
+        )
+
+        if conflict:
+            return False, conflict
 
     return True, ""
 
@@ -625,6 +721,17 @@ def register_signal_ex(
                     raise SignalRejected(
                         "cooldown",
                         f"{symbol} cooldown, {remaining:.0f} min left",
+                    )
+
+                conflict = _recent_conflict(
+                    conn, market, symbol,
+                    direction, signal.get("entry"), utc_now(),
+                )
+
+                if conflict:
+                    raise SignalRejected(
+                        conflict,
+                        f"{symbol} {direction} refused: {conflict}",
                     )
 
             cursor = conn.execute("""
