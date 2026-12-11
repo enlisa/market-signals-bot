@@ -1,0 +1,18 @@
+signal_id,market,symbol,entry_mode,code,severity,stored,simulated,detail
+2,CRYPTO,ETHUSDT,PAPER_REFERENCE,EVENT_PRICE,ERROR,99.5,99.0,event SL: event_price != price
+3,CRYPTO,SOLUSDT,PAPER_REFERENCE,EVENT_MISSING,WARN,[],SL,closed by stop but no stop event
+3,CRYPTO,SOLUSDT,PAPER_REFERENCE,SAME_CANDLE_SL_TP,INFO,STOP_LOSS,STOP_LOSS,stop and target touched in one candle; the stop wins
+4,CRYPTO,BTCUSDT,PAPER_REFERENCE,EVENT_MISSING,WARN,[],SL,closed by stop but no stop event
+4,CRYPTO,BTCUSDT,PAPER_REFERENCE,OUTCOME,ERROR,STOP_LOSS,TP3,stored classification differs from the replay
+4,CRYPTO,BTCUSDT,PAPER_REFERENCE,GROSS_R,ERROR,-1.0,3.0,stored realized_r differs from the replayed gross R
+4,CRYPTO,BTCUSDT,PAPER_REFERENCE,EXIT_PRICE,WARN,99.0,104.0,exit price differs
+5,CRYPTO,BTCUSDT,PAPER_REFERENCE,EVENT_MISSING,WARN,[],TP3,closed result has no matching event
+5,CRYPTO,BTCUSDT,PAPER_REFERENCE,R_INTERNAL,ERROR,2.0,3.0,realized_r differs from scaled_r of the stored hit flags
+5,CRYPTO,BTCUSDT,PAPER_REFERENCE,GROSS_R,ERROR,2.0,3.0,stored realized_r differs from the replayed gross R
+6,CRYPTO,BTCUSDT,PAPER_REFERENCE,LEVEL_GEOMETRY,ERROR,103.7,103.0,tp2 is not entry + 3.0R
+6,CRYPTO,BTCUSDT,PAPER_REFERENCE,EVENT_MISSING,WARN,[],TP3,closed result has no matching event
+6,CRYPTO,BTCUSDT,PAPER_REFERENCE,EXIT_TIME,WARN,2026-12-08T10:37:00+00:00,2026-12-08T11:06:00+00:00,29.0 min apart
+7,CRYPTO,ETHUSDT,PAPER_REFERENCE,EVENT_MISSING,WARN,[],SL,closed by stop but no stop event
+7,CRYPTO,ETHUSDT,PAPER_REFERENCE,LEGACY_RESULT_NAME,INFO,STOP_LOSS,SL,old result name compared as SL; the stored value is not changed
+8,FOREX,EUR/USD,PAPER_REFERENCE,EVENT_MISSING,WARN,[],SL,closed by stop but no stop event
+8,FOREX,EUR/USD,PAPER_REFERENCE,NO_CANDLES,COVERAGE,,,no candle file for this instrument

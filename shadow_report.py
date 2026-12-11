@@ -285,11 +285,66 @@ def _sd(values):
     )
 
 
+WIN = ("TP3",)
+LOSS = ("STOP_LOSS",)
+PARTIAL = ("BREAK_EVEN", "PARTIAL_TP1", "PARTIAL_TP2")
+UNKNOWN = ("INSUFFICIENT_DATA", "AMBIGUOUS")
+
+METRIC_KEYS = (
+    "avg_gross_r", "avg_net_r_est", "sum_gross_r", "sum_net_r_est",
+    "positive_rate_pct", "positive_rate_ci95_pct",
+    "profit_factor_gross", "profit_factor_net",
+    "max_drawdown_r_gross", "max_drawdown_r_net_est",
+)
+
+
+def profit_factor(values):
+    """Sum of gains / sum of losses; None without any loss or gain."""
+    gains = sum(v for v in values if v > 1e-9)
+    losses = -sum(v for v in values if v < -1e-9)
+
+    if losses <= 0 or gains <= 0:
+        return None
+
+    return round(gains / losses, 3)
+
+
+def max_drawdown(values):
+    """
+    Largest peak-to-trough fall of the cumulative R curve (in R), starting
+    from 0, in the order given. Defensible only for a chronological list of
+    NON-OVERLAPPING trades; callers pass the position-aware set.
+    """
+    if not values:
+        return None
+
+    peak = equity = worst = 0.0
+
+    for value in values:
+        equity += value
+        peak = max(peak, equity)
+        worst = max(worst, peak - equity)
+
+    return round(worst, 3)
+
+
+def _chronological(rows):
+    return sorted(
+        rows,
+        key=lambda r: (r.get("exit_time") or r["signal_time"], r["id"]),
+    )
+
+
 def summarize(rows):
     simulated = [r for r in rows if r.get("outcome")]
     priced = [r for r in simulated if r["outcome"] in sim.PRICED]
+    ordered = _chronological(priced)
     gross = [r["gross_r"] for r in priced if r["gross_r"] is not None]
     net = [r["net_r_est"] for r in priced if r["net_r_est"] is not None]
+    gross_time = [r["gross_r"] for r in ordered
+                  if r["gross_r"] is not None]
+    net_time = [r["net_r_est"] for r in ordered
+                if r["net_r_est"] is not None]
     counts = {o: 0 for o in sim.OUTCOMES}
 
     for row in simulated:
@@ -298,6 +353,7 @@ def summarize(rows):
     positive = sum(1 for v in gross if v > 1e-9)
     n = len(gross)
     interval = signal_interval(positive, n)
+    unknown = sum(counts[o] for o in UNKNOWN)
 
     return {
         "candidates": len(rows),
@@ -305,6 +361,13 @@ def summarize(rows):
         "unsimulated": len(rows) - len(simulated),
         "priced": n,
         "outcomes": counts,
+        "distribution": {
+            "win_tp3": sum(counts[o] for o in WIN),
+            "loss_stop": sum(counts[o] for o in LOSS),
+            "partial_or_break_even": sum(counts[o] for o in PARTIAL),
+            "timeout": counts["TIMEOUT"],
+            "unknown_no_r": unknown,
+        },
         "positive_rate_pct": (
             round(positive / n * 100, 2) if n else None
         ),
@@ -314,6 +377,17 @@ def summarize(rows):
         "net_basis": "ESTIMATE",
         "sum_gross_r": round(sum(gross), 2) if gross else None,
         "sum_net_r_est": round(sum(net), 2) if net else None,
+        "profit_factor_gross": profit_factor(gross),
+        "profit_factor_net": profit_factor(net),
+        "max_drawdown_r_gross": max_drawdown(gross_time),
+        "max_drawdown_r_net_est": max_drawdown(net_time),
+        "drawdown_basis": (
+            "cumulative R of position-aware trades in exit-time order; "
+            "1R per trade, no compounding, symbols pooled within a market"
+        ),
+        "missing_data_rate_pct": (
+            round((len(rows) - n) / len(rows) * 100, 2) if rows else None
+        ),
         "sample_ok": n >= config.MIN_SAMPLE_SIZE,
         "note": (
             "descriptive only"
@@ -323,6 +397,21 @@ def summarize(rows):
         ),
         "_gross": gross,
     }
+
+
+def redact(summary):
+    """Hide every performance figure below MIN_SAMPLE_SIZE."""
+    out = {k: v for k, v in summary.items() if not k.startswith("_")}
+
+    if summary["sample_ok"]:
+        out["status"] = "DESCRIPTIVE ONLY"
+        return out
+
+    for key in METRIC_KEYS:
+        out[key] = None
+
+    out["status"] = "INSUFFICIENT SAMPLE"
+    return out
 
 
 def signal_interval(successes, total):
@@ -365,7 +454,7 @@ def compare(a, b):
 
 
 def _public(summary):
-    return {k: v for k, v in summary.items() if not k.startswith("_")}
+    return redact(summary)
 
 
 def _breakdown(rows, key):
@@ -451,6 +540,54 @@ def build_report(rows, provider=None):
             for set_name in ("A_baseline", "B1_baseline_and_filters")
         },
     }
+
+
+def coverage(rows):
+    """Data coverage of one market's candidates."""
+    total = len(rows)
+    outcome = [r.get("outcome") for r in rows]
+    priced = sum(1 for o in outcome if o in sim.PRICED)
+    return {
+        "candidates": total,
+        "priced": priced,
+        "insufficient_data": outcome.count("INSUFFICIENT_DATA"),
+        "ambiguous": outcome.count("AMBIGUOUS"),
+        "unsimulated": sum(1 for o in outcome if o is None),
+        "missing_data_rate_pct": (
+            round((total - priced) / total * 100, 2) if total else None
+        ),
+    }
+
+
+DISCLOSURES = (
+    "SELECTION BIAS: only candidates that passed the entry gate exist; "
+    "baseline A is selected by the public score; B1/B2 are selected again "
+    "by filters that were chosen with knowledge of this kind of data and "
+    "are not calibrated or tested out of sample.",
+    "MISSING DATA: candidates without a complete candle record are counted "
+    "as INSUFFICIENT_DATA and carry no R; the rate is shown per market. "
+    "Results describe only the candidates that could be replayed.",
+    "NOT INDEPENDENT: signals on correlated symbols and consecutive scans "
+    "of one setup are not independent observations. The position rule "
+    "removes overlaps per symbol only; cross-symbol correlation remains.",
+    "COSTS are ESTIMATES (fees, slippage and, unless stored, spread). "
+    "Net R is an estimate and is never mixed with gross R.",
+    "No statistical significance is claimed anywhere in this report.",
+)
+
+
+def build_market_reports(rows, provider=None):
+    """Separate reports per market. Crypto and Forex are never pooled."""
+    result = {}
+
+    for market in sorted({r["market"] for r in rows}):
+        subset = [r for r in rows if r["market"] == market]
+        result[market] = {
+            "coverage": coverage(subset),
+            **build_report(subset, provider),
+        }
+
+    return {"markets": result, "disclosures": list(DISCLOSURES)}
 
 
 def format_report(report):

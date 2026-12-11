@@ -760,7 +760,8 @@ def test_backup_and_integrity_cover_the_shadow_table(tmp_db):
 RESEARCH_MODULES = (
     "shadow_ledger", "market_regime", "market_structure",
     "entry_quality", "exposure_filter", "cost_model",
-    "shadow_simulator", "shadow_report",
+    "shadow_simulator", "shadow_report", "shadow_backfill",
+    "shadow_validate",
 )
 
 
@@ -783,8 +784,8 @@ def test_only_the_two_engines_import_the_ledger():
         if re.search(r"^\s*import shadow_ledger\b", p.read_text(), re.M)
     )
     assert importers == [
-        "forex_signal_engine.py", "shadow_simulator.py",
-        "signal_engine.py",
+        "forex_signal_engine.py", "shadow_backfill.py",
+        "shadow_simulator.py", "signal_engine.py",
     ]
 
 

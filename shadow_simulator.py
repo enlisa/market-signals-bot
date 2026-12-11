@@ -98,6 +98,7 @@ _DDL = (
         same_candle_conflict INTEGER NOT NULL DEFAULT 0,
         details TEXT,
         simulator_version INTEGER NOT NULL,
+        execution_model TEXT,
         FOREIGN KEY(candidate_id) REFERENCES shadow_candidates(id)
     )
     """,
@@ -113,6 +114,15 @@ def ensure_tables(conn):
 
     for statement in _DDL:
         conn.execute(statement)
+
+    # Additive column for tables created by the first simulator version.
+    columns = {r[1] for r in conn.execute(
+        "PRAGMA table_info(shadow_outcomes)")}
+
+    if "execution_model" not in columns:
+        conn.execute(
+            "ALTER TABLE shadow_outcomes ADD COLUMN execution_model TEXT"
+        )
 
 
 # ---------------------------------------------------------------------
@@ -231,7 +241,7 @@ def _finish(candidate, outcome, final, **extra):
     return result
 
 
-def simulate_candidate(candidate, candles, now=None):
+def _simulate(candidate, candles, now=None):
     """
     Simulate ONE candidate. `candles` is a DataFrame of 1m candles with
     open_time, open, high, low, close (anything else is ignored). Returns a
@@ -445,6 +455,121 @@ def _priced(
 
 
 # ---------------------------------------------------------------------
+# Execution models
+# ---------------------------------------------------------------------
+#
+# REFERENCE  fill at the recorded reference price, stored cost model.
+# MODEL      market specific, and recomputes the cost:
+#   CRYPTO   the live bot buys at the ASK and sells at the BID. The fill is
+#            the reference price +/- half the spread (LONG up, SHORT down)
+#            and the same risk distance is kept, so stop and targets shift
+#            with the fill (main.prepare_crypto_market_entry). Half the
+#            spread is therefore already inside the fill; the cost model
+#            charges only the other half (no double counting). The spread
+#            is MEASURED when the candidate carries entry_bid / entry_ask,
+#            otherwise an ESTIMATE from config.
+#   FOREX    no reliable bid/ask exists in the data, so the reference price
+#            is used (labelled REFERENCE_PRICE) and the full spread,
+#            slippage and commission are charged as ESTIMATEs.
+
+EXECUTION_MODELS = ("REFERENCE", "MODEL")
+
+
+def _apply_model(candidate):
+    import cost_model
+
+    market = str(candidate["market"]).upper()
+    entry = float(candidate["entry"])
+    direction = str(candidate["direction"]).upper()
+    risk = float(
+        candidate.get("risk_distance")
+        or abs(entry - float(candidate["stop_loss"]))
+    )
+    info = {"model": None, "basis": None, "entry_reference": entry,
+            "entry_fill": entry, "shift": 0.0, "label": None}
+
+    if market == "CRYPTO":
+        bid, ask = candidate.get("entry_bid"), candidate.get("entry_ask")
+        measured = (
+            bid is not None and ask is not None
+            and float(ask) > float(bid) > 0
+        )
+        spread = (
+            float(ask) - float(bid) if measured
+            else entry * config.SHADOW_CRYPTO_SPREAD_RATE
+        )
+        half = spread / 2
+        sign = 1 if direction == "LONG" else -1
+        fill = entry + sign * half
+        shift = fill - entry
+        moved = dict(candidate)
+        moved["entry"] = fill
+
+        for key in ("stop_loss", "tp1", "tp2", "tp3"):
+            moved[key] = float(candidate[key]) + shift
+
+        info.update(
+            model="CRYPTO_BID_ASK",
+            basis="MEASURED" if measured else "ESTIMATE",
+            entry_fill=fill, shift=shift,
+            label=(
+                "fill at ask (LONG) / bid (SHORT), spread "
+                + ("measured" if measured else "ESTIMATED")
+            ),
+        )
+        costs = cost_model.crypto_cost(
+            fill, risk,
+            spread_price=spread if measured else None,
+            entry_includes_half_spread=True,
+        )
+    else:
+        moved = dict(candidate)
+        info.update(
+            model="FOREX_REFERENCE_PRICE", basis="ESTIMATE",
+            label="reference price (no reliable bid/ask); spread, "
+                  "slippage and commission are ESTIMATES",
+        )
+        costs = cost_model.forex_cost(candidate["symbol"], risk)
+
+    moved["costs"] = costs
+    return moved, info, costs
+
+
+def simulate_candidate(candidate, candles, now=None, execution="REFERENCE"):
+    """
+    Simulate one candidate. See the module docstring for the rules and the
+    block above for the `execution` models.
+    """
+    if execution not in EXECUTION_MODELS:
+        raise ValueError(f"Unknown execution model: {execution}")
+
+    if execution == "REFERENCE":
+        result = _simulate(candidate, candles, now)
+        result["execution"] = {
+            "model": "REFERENCE", "basis": "ESTIMATE",
+            "label": "fill at the recorded reference price",
+        }
+        return result
+
+    try:
+        moved, info, costs = _apply_model(candidate)
+    except (KeyError, TypeError, ValueError):
+        result = _simulate(candidate, candles, now)
+        result["execution"] = {"model": "INVALID_INPUT"}
+        return result
+
+    result = _simulate(moved, candles, now)
+    result["execution"] = info
+    result["cost_components"] = {
+        k: costs.get(k) for k in
+        ("fee_r", "spread_r", "slippage_r", "commission_r", "cost_r",
+         "basis", "total_cost_price", "risk_distance")
+        if k in costs
+    }
+    return result
+
+
+# ---------------------------------------------------------------------
 # Persistence and jobs
 # ---------------------------------------------------------------------
 
@@ -464,8 +589,8 @@ def store(candidate_id, result, simulated_at=None):
                 cost_r, cost_basis, entry_time, exit_time, exit_price,
                 exit_reason, tp1_time, tp2_time, tp3_time, stop_time,
                 candles_used, same_candle_conflict, details,
-                simulator_version
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                simulator_version, execution_model
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 candidate_id, stamp, result["outcome"], result["gross_r"],
@@ -476,8 +601,14 @@ def store(candidate_id, result, simulated_at=None):
                 result["tp2_time"], result["tp3_time"],
                 result["stop_time"], result["candles_used"],
                 1 if result["same_candle_conflict"] else 0,
-                json.dumps(result["details"], sort_keys=True, default=str),
+                json.dumps(
+                    {**result["details"],
+                     "execution": result.get("execution"),
+                     "cost_components": result.get("cost_components")},
+                    sort_keys=True, default=str,
+                ),
                 SIMULATOR_VERSION,
+                (result.get("execution") or {}).get("model"),
             ),
         )
         return cursor.rowcount == 1
@@ -504,7 +635,8 @@ def pending_candidates(limit=200, market=None):
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
-def run_pending(provider, now=None, limit=200, market=None):
+def run_pending(provider, now=None, limit=200, market=None,
+                execution="REFERENCE"):
     """
     Simulate every candidate that has no stored outcome.
 
@@ -529,7 +661,9 @@ def run_pending(provider, now=None, limit=200, market=None):
             candles = provider(
                 candidate["market"], candidate["symbol"], start, end
             )
-            result = simulate_candidate(candidate, candles, now)
+            result = simulate_candidate(
+                candidate, candles, now, execution
+            )
 
             if not result["final"]:
                 summary["pending"] += 1
