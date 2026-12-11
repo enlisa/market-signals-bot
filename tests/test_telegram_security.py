@@ -24,7 +24,7 @@ STUBS = ROOT / "tests" / "stubs"
 TOKEN = "123456789:AAFakeTokenValueForTestsOnly_abcdefghijk"
 
 COMMANDS = {"start", "status", "scan", "scanforex", "testforex", "users",
-            "performance"}
+            "performance", "export"}
 
 
 @pytest.fixture
