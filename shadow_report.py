@@ -44,6 +44,7 @@ import pandas as pd
 import config
 import exposure_filter
 import shadow_simulator as sim
+import sqlite_readonly
 
 JSON_COLUMNS = (
     "score_breakdown", "regime_detail", "structure",
@@ -611,6 +612,23 @@ def format_report(report):
     return "\n".join(lines)
 
 
+def open_database_read_only(path):
+    """
+    mode=ro with a percent-encoded path, then proof of which file SQLite
+    opened. Exits (nothing read) if it is not the requested file.
+    """
+    conn = sqlite3.connect(sqlite_readonly.readonly_uri(path), uri=True)
+
+    try:
+        sqlite_readonly.verify_opened(conn, path)
+    except sqlite_readonly.OpenedDatabaseMismatch:
+        raise SystemExit(
+            "The opened database differs from the requested file; "
+            "nothing was read.") from None
+
+    return conn
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Shadow comparison report from a COPY of a database "
@@ -618,7 +636,7 @@ def main(argv=None):
     )
     parser.add_argument("database")
     args = parser.parse_args(argv)
-    conn = sqlite3.connect(f"file:{args.database}?mode=ro", uri=True)
+    conn = open_database_read_only(args.database)
     report = build_report(load_rows(conn))
     conn.close()
     print(json.dumps(report, indent=2, default=str))
