@@ -108,6 +108,42 @@ MIN_RISK_REWARD = 2.0
 CRYPTO_CANDLE_LIMIT = 1000
 
 # ---------------------------------------------------------
+# SELECTIVE FILTERS AND QUALITY SCORE MODEL (see docs/SELECTIVE_SIGNALS.md)
+# ---------------------------------------------------------
+
+# "v2" scores only confirmations that are NOT already required by the
+# entry gate (independent evidence). "legacy" restores the previous
+# formula exactly, as an emergency switch. Quality Score is a ranking of
+# setup quality, NOT a probability of profit.
+SCORE_MODEL = _env_str("SCORE_MODEL", "v2").lower()
+
+if SCORE_MODEL not in ("v2", "legacy"):
+    SCORE_MODEL = "v2"
+
+# Extra entry gates and duplicate rules for the existing 1m/5m/15m
+# strategies. "false" restores the previous gates. Thresholds below are
+# PROVISIONAL design values, not fitted to results.
+SELECTIVE_FILTERS = _env_bool("SELECTIVE_FILTERS", True)
+
+# Reject entries that are chasing: |price - EMA20(1m)| / ATR(1m).
+MAX_EXTENSION_ATR = _env_float("MAX_EXTENSION_ATR", 1.5)
+
+# Reject choppy trends: |EMA20 - EMA50| / ATR on the 15m chart must be at
+# least this value (the EMA stack alone also passes in tight ranges).
+MIN_TREND_SEPARATION_ATR = _env_float("MIN_TREND_SEPARATION_ATR", 0.5)
+
+# Crypto only: the signal candle must show at least average volume.
+MIN_VOLUME_RATIO_CRYPTO = _env_float("MIN_VOLUME_RATIO_CRYPTO", 1.0)
+
+# Tracker rules (per market + symbol), minutes. 0 disables a rule.
+REVERSAL_LOCKOUT_MINUTES = _env_int("REVERSAL_LOCKOUT_MINUTES", 60)
+REPEAT_LEVEL_MINUTES = _env_int("REPEAT_LEVEL_MINUTES", 120)
+
+# Same-direction repeat inside that window is a duplicate unless the new
+# entry is at least this many previous risk distances beyond the old one.
+REPEAT_LEVEL_RISK_MULTIPLE = _env_float("REPEAT_LEVEL_RISK_MULTIPLE", 1.0)
+
+# ---------------------------------------------------------
 # TELEGRAM / SECURITY
 # ---------------------------------------------------------
 
@@ -223,3 +259,51 @@ TWELVE_DATA_MAX_PER_MINUTE = _env_int("TWELVE_DATA_MAX_PER_MINUTE", 8)
 HTTP_MAX_ATTEMPTS = _env_int("HTTP_MAX_ATTEMPTS", 4)
 HTTP_BASE_DELAY = _env_float("HTTP_BASE_DELAY", 1.0)
 HTTP_MAX_DELAY = _env_float("HTTP_MAX_DELAY", 30.0)
+
+
+# ---------------------------------------------------------
+# 4H PAPER STRATEGY (separate strategy, separate tables and reports)
+# ---------------------------------------------------------
+# Disabled by default so deploying this code changes nothing. Set
+# FOURH_ENABLED=true to start the 4H scan and monitor jobs.
+FOURH_ENABLED = _env_bool("FOURH_ENABLED", False)
+
+# 4H candles are evaluated only after they are fully closed. Binance 4H
+# candles open at 00/04/08/12/16/20 UTC; Twelve Data is requested in UTC.
+FOURH_CANDLE_LIMIT = _env_int("FOURH_CANDLE_LIMIT", 500)
+FOURH_MIN_CANDLES = 220
+
+# Stop: beyond the pullback swing, padded by this many ATR(4H); the
+# resulting risk must stay inside the ATR band or the setup is skipped.
+FOURH_STOP_PAD_ATR = 0.25
+FOURH_MIN_RISK_ATR = 1.0
+FOURH_MAX_RISK_ATR = 3.0
+
+# Targets in R (initial risk). Half the position closes at TP1, the stop
+# then moves to entry, the other half targets TP2.
+FOURH_TP1_R = 1.5
+FOURH_TP2_R = 3.0
+FOURH_TP1_FRACTION = 0.5
+
+# A trade that has neither stopped nor reached TP2 after this many closed
+# 4H candles is closed at that candle's close.
+FOURH_MAX_HOLD_CANDLES = _env_int("FOURH_MAX_HOLD_CANDLES", 18)
+
+# No new signal for the same market+symbol for this many 4H candles after
+# the previous one closed (and no opposite signal for twice as long).
+FOURH_COOLDOWN_CANDLES = _env_int("FOURH_COOLDOWN_CANDLES", 2)
+
+# Open 4H paper signals allowed at once per market.
+FOURH_MAX_OPEN_PER_MARKET = _env_int("FOURH_MAX_OPEN_PER_MARKET", 2)
+
+# Cost ASSUMPTIONS (not verified market data). Per side, fraction of price.
+FOURH_CRYPTO_FEE_RATE = _env_float("FOURH_CRYPTO_FEE_RATE", CRYPTO_FEE_RATE)
+FOURH_CRYPTO_SLIPPAGE_RATE = _env_float("FOURH_CRYPTO_SLIPPAGE_RATE", 0.0005)
+
+# Forex: assumed round-trip spread and per-side slippage, in pips.
+FOURH_FOREX_SPREAD_PIPS = _env_float("FOURH_FOREX_SPREAD_PIPS", 1.0)
+FOURH_FOREX_SLIPPAGE_PIPS = _env_float("FOURH_FOREX_SLIPPAGE_PIPS", 0.2)
+
+# A 4H setup is skipped when estimated round-trip costs (fees, spread and
+# slippage) would exceed this fraction of the initial risk (R).
+FOURH_MAX_COST_R = 0.25
