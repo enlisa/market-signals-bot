@@ -28,6 +28,7 @@ import sqlite3
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 EXPORT_VERSION = 1
 
@@ -65,21 +66,37 @@ def _sha256_file(path):
 
 
 def open_readonly(db_path):
+    """
+    Open the database strictly read-only.
+
+    The path is percent-encoded before it goes into the SQLite URI, so
+    characters such as '#', '?', '%', '&', spaces or non-ASCII letters can
+    neither cut the path short nor smuggle in URI parameters (which would
+    drop mode=ro and could create a stray file). After opening, SQLite is
+    asked which file it really opened and that must be the intended one.
+    """
     path = Path(db_path)
 
     if not path.is_file() or path.stat().st_size == 0:
         raise ExportError("The database file was not found.")
 
+    resolved = path.resolve()
+
     try:
         conn = sqlite3.connect(
-            f"file:{path.resolve()}?mode=ro", uri=True,
+            f"file:{quote(str(resolved), safe='/')}?mode=ro", uri=True,
             timeout=30, isolation_level=None)
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        opened = conn.execute("PRAGMA database_list").fetchone()[2]
     except sqlite3.Error:
         raise ExportError("The database could not be opened read-only.") \
             from None
+
+    if not opened or Path(opened).resolve() != resolved:
+        conn.close()
+        raise ExportError("The database could not be opened read-only.")
 
     return conn
 

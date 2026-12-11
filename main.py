@@ -1141,6 +1141,11 @@ async def export_command(
     kind = "csv+sqlite" if arguments else "csv"
     export_audit("start", "started", kind=kind)
 
+    # Documents that really reached Telegram, and the one being sent when
+    # something fails. Used to report a PARTIAL delivery explicitly.
+    delivered = []
+    in_flight = None
+
     try:
         await update.message.reply_text("Preparing the export...")
 
@@ -1160,6 +1165,9 @@ async def export_command(
             zipped = result["zip"]
             rows = zipped["rows"]
 
+            # Everything is built and verified BEFORE the first upload.
+            in_flight = ("csv_zip", "CSV zip", zipped["path"].name)
+
             with open(zipped["path"], "rb") as handle:
                 await update.message.reply_document(
                     document=handle,
@@ -1172,8 +1180,13 @@ async def export_command(
                     ),
                 )
 
+            delivered.append(in_flight)
+            in_flight = None
+
             if "db" in result:
                 copy = result["db"]
+                in_flight = (
+                    "sqlite_copy", "SQLite copy", copy["path"].name)
 
                 with open(copy["path"], "rb") as handle:
                     await update.message.reply_document(
@@ -1185,6 +1198,9 @@ async def export_command(
                         ),
                     )
 
+                delivered.append(in_flight)
+                in_flight = None
+
         export_audit(
             "success", "delivered", kind=kind,
             signals=rows["tracked_signals"],
@@ -1192,18 +1208,39 @@ async def export_command(
             counts_verified=("db" in result),
         )
 
-    except export_service.ExportError as exc:
-        # ExportError messages are fixed, safe strings (no paths or ids).
-        export_audit("failure", "refused", level=logging.WARNING,
-                     kind=kind, reason=f'"{exc}"')
-        await update.message.reply_text(f"Export failed: {exc}")
-
     except Exception as exc:
-        # Only the exception class: its message could hold anything.
-        export_audit("failure", "error", level=logging.ERROR, kind=kind,
-                     error_type=type(exc).__name__)
-        await update.message.reply_text(
-            "Export failed. See the server log.")
+        if delivered and in_flight:
+            # Part of the export reached the admin: never "success", never
+            # a plain "failed" either. Say exactly what was and was not
+            # delivered. File names are timestamps only (no paths or ids).
+            missing = in_flight[1:]
+            export_audit(
+                "failure", "partial", level=logging.ERROR, kind=kind,
+                delivered=",".join(d[0] for d in delivered),
+                not_delivered=in_flight[0],
+                error_type=type(exc).__name__,
+            )
+            await update.message.reply_text(
+                "Export PARTIAL: the export did not complete.\n"
+                + "".join(
+                    f"Delivered: {d[1]} ({d[2]})\n" for d in delivered)
+                + f"NOT delivered: {missing[0]} ({missing[1]})\n"
+                + "Use /export db again after the cooldown to retry. "
+                "See the server log."
+            )
+
+        elif isinstance(exc, export_service.ExportError):
+            # ExportError messages are fixed, safe strings.
+            export_audit("failure", "refused", level=logging.WARNING,
+                         kind=kind, reason=f'"{exc}"')
+            await update.message.reply_text(f"Export failed: {exc}")
+
+        else:
+            # Only the exception class: its message could hold anything.
+            export_audit("failure", "error", level=logging.ERROR,
+                         kind=kind, error_type=type(exc).__name__)
+            await update.message.reply_text(
+                "Export failed. See the server log.")
 
     finally:
         _export_state["busy"] = False

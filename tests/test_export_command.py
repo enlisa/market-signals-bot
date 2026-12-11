@@ -667,3 +667,226 @@ def test_unknown_argument_usage_carries_the_warning(bot, tmp_db):
     update, msg, sent = make_update()
     run(bot.export_command(update, ctx("zzz")))
     assert "NOT a restore backup" in msg.reply_text.call_args[0][0]
+
+
+# ---------------------------------------------------------------------
+# G1: URI-special characters in the database path
+# ---------------------------------------------------------------------
+
+from pathlib import Path
+
+SPECIAL_DIRS = [
+    "we#ird", "q?mark", "sp ace", "pct%20x", "amp&eq=1", "plus+sign",
+    "semi;colon", "ünï-çødé", "both#and?x", "tilde~(paren)", "a%23b",
+    "file:colon", "100%", "quote'\"s", "[brackets]", "hash#?%&=+ mix",
+]
+
+
+def tree(root):
+    return sorted(str(p.relative_to(root)) for p in Path(root).rglob("*"))
+
+
+@pytest.mark.parametrize("name", SPECIAL_DIRS)
+def test_special_characters_in_the_path_open_the_intended_db_read_only(
+        name, tmp_path):
+    folder = tmp_path / name
+    path = folder / f"s#{name[:3]}?.db"
+    legacy_db(path)
+    before_tree = tree(tmp_path)
+    before_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    conn = export_service.open_readonly(path)
+
+    assert conn.execute(
+        "SELECT COUNT(*) FROM tracked_signals").fetchone()[0] == 3
+    assert conn.execute("PRAGMA database_list").fetchone()[2] == \
+        str(path.resolve())
+
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute("DELETE FROM tracked_signals")
+
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute("CREATE TABLE intruder (a)")
+
+    with pytest.raises(sqlite3.OperationalError):
+        conn.execute("INSERT INTO subscribers (chat_id, created_at) "
+                     "VALUES (9, 'x')")
+
+    conn.close()
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before_hash
+    assert tree(tmp_path) == before_tree          # no stray file anywhere
+
+
+@pytest.mark.parametrize("name", ["we#ird", "q?mark", "sp ace", "pct%20x"])
+def test_exports_work_from_a_path_with_special_characters(name, tmp_path):
+    path = tmp_path / name / "s.db"
+    legacy_db(path)
+    out = tmp_path / "out"
+    out.mkdir()
+    archive = export_service.export_signals_zip(path, out)
+    assert archive["rows"] == {"tracked_signals": 3, "signal_events": 4}
+    copy = export_service.export_sqlite_copy(path, out)
+    assert copy["counts_verified"] is True
+    assert not [p for p in tmp_path.rglob("*") if p.name in
+                ("we", "q", "pct", "sp")]           # truncated-path strays
+
+
+def test_a_missing_special_path_creates_nothing(tmp_path):
+    ghost = tmp_path / "no#such?dir" / "s.db"
+
+    with pytest.raises(export_service.ExportError,
+                       match="database file was not found"):
+        export_service.open_readonly(ghost)
+
+    assert tree(tmp_path) == []
+
+
+def test_wrong_file_opened_is_detected(tmp_path, monkeypatch):
+    real = tmp_path / "real.db"
+    other = tmp_path / "other.db"
+    legacy_db(real)
+    legacy_db(other)
+    monkeypatch.setattr(
+        export_service, "quote",
+        lambda value, safe="/": str(other.resolve()))
+
+    with pytest.raises(export_service.ExportError,
+                       match="could not be opened read-only"):
+        export_service.open_readonly(real)
+
+
+def test_uri_always_keeps_mode_ro(tmp_path, monkeypatch):
+    seen = []
+    real_connect = sqlite3.connect
+    path = tmp_path / "we#ird?" / "s.db"
+    legacy_db(path)
+
+    def spy(target, *a, **k):
+        seen.append(target)
+        return real_connect(target, *a, **k)
+
+    monkeypatch.setattr(export_service.sqlite3, "connect", spy)
+    export_service.open_readonly(path).close()
+    uri = seen[0]
+    assert uri.endswith("?mode=ro") and uri.count("?") == 1
+    assert "#" not in uri and "%23" in uri and "%3F" in uri
+
+
+# ---------------------------------------------------------------------
+# G2: partial Telegram delivery is reported explicitly
+# ---------------------------------------------------------------------
+
+def fail_second_upload(msg, sent):
+    calls = [0]
+
+    async def reply_document(document, filename=None, caption=None, **kw):
+        calls[0] += 1
+
+        if calls[0] == 2:
+            raise ConnectionError(f"upload failed {TOKEN}")
+
+        sent.append({"filename": filename, "caption": caption,
+                     "data": document.read()})
+
+    msg.reply_document = reply_document
+
+
+def test_partial_delivery_is_reported_clearly(bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+    fail_second_upload(msg, sent)
+    run(bot.export_command(update, ctx("db")))
+    assert len(sent) == 1 and sent[0]["filename"].endswith(".zip")
+    text = msg.reply_text.call_args[0][0]
+    assert text.startswith("Export PARTIAL")
+    assert f"Delivered: CSV zip ({sent[0]['filename']})" in text
+    assert re.search(
+        r"NOT delivered: SQLite copy \(marketscope-backup-\d{8}T\d{6}Z"
+        r"\.db\.gz\)", text)
+    assert "/export db again" in text
+    assert TOKEN not in text and str(tmp_db) not in text
+    assert "Export failed" not in text
+    assert bot._export_state["busy"] is False
+
+
+def test_partial_delivery_is_never_audited_as_success(
+        bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+    fail_second_upload(msg, sent)
+    run(bot.export_command(update, ctx("db")))
+    lines = audit_lines(caplog)
+    assert len(lines) == 2 and "event=start" in lines[0]
+    assert ("event=failure outcome=partial kind=csv+sqlite "
+            "delivered=csv_zip not_delivered=sqlite_copy "
+            "error_type=ConnectionError") in lines[1]
+    joined = " ".join(lines)
+    assert "event=success" not in joined and "outcome=delivered" not in \
+        joined
+    assert AUDIT_TS.search(lines[1])
+    assert_clean("\n".join(r.getMessage() for r in caplog.records), tmp_db)
+    assert all(r.levelno >= logging.ERROR for r in caplog.records
+               if "outcome=partial" in r.getMessage())
+
+
+def test_first_upload_failing_is_not_called_partial(bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+
+    async def broken(document, filename=None, caption=None, **kw):
+        raise ConnectionError("down")
+
+    msg.reply_document = broken
+    run(bot.export_command(update, ctx("db")))
+    assert msg.reply_text.call_args[0][0] == \
+        "Export failed. See the server log."
+    lines = audit_lines(caplog)
+    assert "outcome=error" in lines[-1] and "partial" not in lines[-1]
+
+
+def test_csv_only_upload_failure_is_not_partial(bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+
+    async def broken(document, filename=None, caption=None, **kw):
+        raise ConnectionError("down")
+
+    msg.reply_document = broken
+    run(bot.export_command(update, ctx()))
+    assert "PARTIAL" not in msg.reply_text.call_args[0][0]
+    assert "outcome=error" in audit_lines(caplog)[-1]
+
+
+def test_partial_delivery_cleans_up_and_allows_a_retry(
+        bot, tmp_db, monkeypatch, tmp_path):
+    import tempfile
+    legacy_db(tmp_db)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    clock = [500.0]
+    monkeypatch.setattr(bot, "_export_clock", lambda: clock[0])
+    update, msg, sent = make_update()
+    fail_second_upload(msg, sent)
+    run(bot.export_command(update, ctx("db")))
+    assert list(scratch.iterdir()) == []
+    update2, msg2, sent2 = make_update()
+    clock[0] += 61
+    run(bot.export_command(update2, ctx("db")))
+    assert len(sent2) == 2 and "PARTIAL" not in " ".join(
+        c[0][0] for c in msg2.reply_text.call_args_list)
+
+
+def test_full_success_is_unchanged_and_logged_as_delivered(
+        bot, tmp_db, caplog):
+    legacy_db(tmp_db)
+    caplog.set_level(logging.INFO)
+    update, msg, sent = make_update()
+    run(bot.export_command(update, ctx("db")))
+    assert len(sent) == 2
+    assert "event=success outcome=delivered" in audit_lines(caplog)[-1]
+    assert "PARTIAL" not in " ".join(
+        c[0][0] for c in msg.reply_text.call_args_list)
