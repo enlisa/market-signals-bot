@@ -74,6 +74,11 @@ _CLOSES = {}
 _CLOSES_KEEP = 200
 
 
+def clear_cache():
+    """Forget the in-process candle cache (what a restart does)."""
+    _CLOSES.clear()
+
+
 def _now():
     return datetime.now(timezone.utc)
 
@@ -111,8 +116,9 @@ def build_levels(direction, price, atr):
 
 def _remember_closes(market, symbol, frame):
     try:
-        closes = [float(v) for v in frame["close"].tail(_CLOSES_KEEP)]
-        _CLOSES[(str(market).upper(), str(symbol))] = closes
+        _CLOSES[(str(market).upper(), str(symbol))] = (
+            frame[["open_time", "close"]].tail(_CLOSES_KEEP).copy()
+        )
     except Exception:
         pass
 

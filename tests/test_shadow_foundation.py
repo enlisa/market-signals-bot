@@ -26,6 +26,13 @@ from tests.helpers import EVENT_PRICE_EVENTS, build_legacy_db, make_1m
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def fresh_cache():
+    shadow_ledger.clear_cache()
+    yield
+    shadow_ledger.clear_cache()
+
+
 def indicators(df):
     return calculate_indicators(df.copy())
 
@@ -573,8 +580,12 @@ def test_exposure_context_is_measured_from_recent_peers(tmp_db):
     base = series(1)
     frames_a = frames_for()
     frames_b = frames_for()
-    closes_a = pd.DataFrame({"close": base})
-    closes_b = pd.DataFrame({"close": derived(base, 2)})
+    stamps = pd.date_range("2026-12-08", periods=len(base), freq="5min",
+                           tz="UTC")
+    closes_a = pd.DataFrame({"open_time": stamps, "close": base})
+    closes_b = pd.DataFrame(
+        {"open_time": stamps, "close": derived(base, 2)}
+    )
     frames_a["5m"], frames_b["5m"] = closes_a, closes_b
 
     for symbol, frames in (("BTCUSDT", frames_a), ("ETHUSDT", frames_b)):
@@ -749,6 +760,7 @@ def test_backup_and_integrity_cover_the_shadow_table(tmp_db):
 RESEARCH_MODULES = (
     "shadow_ledger", "market_regime", "market_structure",
     "entry_quality", "exposure_filter", "cost_model",
+    "shadow_simulator", "shadow_report",
 )
 
 
@@ -770,7 +782,10 @@ def test_only_the_two_engines_import_the_ledger():
         p.name for p in ROOT.glob("*.py")
         if re.search(r"^\s*import shadow_ledger\b", p.read_text(), re.M)
     )
-    assert importers == ["forex_signal_engine.py", "signal_engine.py"]
+    assert importers == [
+        "forex_signal_engine.py", "shadow_simulator.py",
+        "signal_engine.py",
+    ]
 
 
 def test_no_telegram_command_exposes_the_ledger():

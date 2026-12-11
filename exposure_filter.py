@@ -17,9 +17,22 @@ opportunities. Two ingredients, kept separate:
 The signed correlation of two candidates is corr(returns) multiplied by
 the product of their directions, so a LONG on one asset and a SHORT on a
 positively correlated asset count as OFFSETTING, not as the same bet.
+
+LIMITATIONS (important)
+  * This module is a pure calculator. It holds no state and enforces
+    nothing; it is NOT a portfolio-wide exposure control.
+  * The shadow ledger feeds it from an in-process cache of recent candles.
+    That cache is lost on restart and is not shared between processes, so
+    right after a restart pairs report NO_DATA until candles are seen
+    again. Peers are read from the database (persistent), their candles
+    are not.
+  * Correlation is measured on a short window of closed candles and is
+    unstable; the threshold is a research default, not a calibrated value.
 """
 
 import math
+
+import pandas as pd
 
 import config
 
@@ -98,6 +111,65 @@ def measured_correlation(closes_a, closes_b, min_bars=None):
     return None if value is None else round(value, 4)
 
 
+def returns_by_time(frame, as_of=None):
+    """
+    Log returns indexed by candle open time, from a frame with
+    `open_time` and `close`. Only CLOSED candles up to `as_of` (inclusive)
+    are used, and a return is dropped when the two candles it spans are
+    not adjacent (a gap must not look like one big move).
+    """
+    if frame is None or len(frame) < 3:
+        return pd.Series(dtype=float)
+
+    data = frame[["open_time", "close"]].copy()
+    data["open_time"] = pd.to_datetime(data["open_time"], utc=True)
+    data = data.drop_duplicates("open_time").sort_values("open_time")
+
+    if as_of is not None:
+        data = data[data["open_time"] <= pd.Timestamp(as_of)]
+
+    if len(data) < 3:
+        return pd.Series(dtype=float)
+
+    data["close"] = pd.to_numeric(data["close"], errors="coerce")
+    step = data["open_time"].diff().median()
+    gap_ok = data["open_time"].diff() == step
+    ratio = data["close"] / data["close"].shift(1)
+    valid = gap_ok & (data["close"] > 0) & (data["close"].shift(1) > 0)
+    returns = ratio.where(valid).apply(
+        lambda v: math.log(v) if pd.notna(v) and v > 0 else float("nan")
+    )
+    returns.index = data["open_time"]
+    return returns.dropna()
+
+
+def aligned_correlation(frame_a, frame_b, min_bars=None, as_of=None):
+    """
+    Correlation of log returns on the COMMON candle timestamps only.
+
+    status: OK, INSUFFICIENT_DATA (fewer than `min_bars` common returns),
+    ZERO_VARIANCE. `value` is None unless status is OK. Nothing after
+    `as_of` is read.
+    """
+    min_bars = min_bars or config.CORRELATION_MIN_BARS
+    ra = returns_by_time(frame_a, as_of)
+    rb = returns_by_time(frame_b, as_of)
+    common = ra.index.intersection(rb.index)
+
+    if len(common) < min_bars:
+        return {"value": None, "n": int(len(common)),
+                "status": "INSUFFICIENT_DATA"}
+
+    value = pearson(list(ra.loc[common]), list(rb.loc[common]))
+
+    if value is None:
+        return {"value": None, "n": int(len(common)),
+                "status": "ZERO_VARIANCE"}
+
+    return {"value": round(value, 4), "n": int(len(common)),
+            "status": "OK"}
+
+
 def _direction_sign(direction):
     return 1 if str(direction).upper() == "LONG" else -1
 
@@ -127,9 +199,18 @@ def assess_pair(a, b, closes_a=None, closes_b=None, threshold=None):
     )
     shared = shared_exposure(a, b)
     corr = None
+    data_status = "NO_DATA"
+    n_bars = 0
 
-    if closes_a is not None and closes_b is not None:
+    if isinstance(closes_a, pd.DataFrame) and isinstance(
+        closes_b, pd.DataFrame
+    ):
+        measured = aligned_correlation(closes_a, closes_b)
+        corr = measured["value"]
+        data_status, n_bars = measured["status"], measured["n"]
+    elif closes_a is not None and closes_b is not None:
         corr = measured_correlation(closes_a, closes_b)
+        data_status = "OK" if corr is not None else "INSUFFICIENT_DATA"
 
     signed = signed_correlation(a, b, corr)
 
@@ -147,6 +228,8 @@ def assess_pair(a, b, closes_a=None, closes_b=None, threshold=None):
         "signed_correlation": signed,
         "shared_legs": shared,
         "status": status,
+        "data_status": data_status,
+        "n_bars": n_bars,
     }
 
 

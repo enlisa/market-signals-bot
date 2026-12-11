@@ -41,9 +41,23 @@ def crypto_cost(
     fee_rate=None,
     spread_price=None,
     slippage_rate=None,
+    entry_includes_half_spread=False,
 ):
     """
     Round-trip crypto cost: entry fee + exit fee + spread + slippage.
+
+    Units: every *_price figure is quote currency per 1 unit of base for
+    ONE round trip; every *_r figure is that value divided by
+    `risk_distance` (also in price). `fee_rate` and `slippage_rate` are
+    PER SIDE fractions of the entry price (0.001 = 0.1%); slippage is
+    charged on entry and on exit, fees are charged on entry and on exit.
+
+    Spread: a market round trip crosses the spread twice (half at each
+    side), i.e. ONE full spread when the reference entry is a mid or a
+    last-trade price. If the entry price is already the ASK (LONG) or BID
+    (SHORT), the entry already paid half the spread, so pass
+    `entry_includes_half_spread=True` and only the other half is charged
+    (no double counting).
 
     `spread_price` (ask - bid, in price) is MEASURED when given; otherwise
     an ESTIMATE from config. Slippage is always an ESTIMATE unless the
@@ -68,17 +82,30 @@ def crypto_cost(
     entry_fee = entry * fee_rate
     exit_fee = entry * fee_rate
     slippage = entry * slippage_rate * 2
-    total = entry_fee + exit_fee + float(spread_price) + slippage
+    spread_cost = float(spread_price) * (
+        0.5 if entry_includes_half_spread else 1.0
+    )
+    total = entry_fee + exit_fee + spread_cost + slippage
     cost_r = total / risk
 
     return {
         "market": "CRYPTO",
         "entry_fee": round(entry_fee, 8),
         "exit_fee": round(exit_fee, 8),
-        "spread": round(float(spread_price), 8),
+        "spread": round(spread_cost, 8),
+        "spread_quoted": round(float(spread_price), 8),
         "slippage": round(slippage, 8),
         "total_cost_price": round(total, 8),
         "cost_r": round(cost_r, 4),
+        "fee_r": round((entry_fee + exit_fee) / risk, 4),
+        "spread_r": round(spread_cost / risk, 4),
+        "slippage_r": round(slippage / risk, 4),
+        "risk_distance": round(risk, 8),
+        "risk_pct_of_entry": round(risk / entry * 100, 5),
+        "cost_pct_of_entry": round(total / entry * 100, 5),
+        "entry_includes_half_spread": bool(entry_includes_half_spread),
+        "units": {"price": "quote per base, one round trip",
+                  "r": "price cost / risk_distance"},
         "basis": {
             "fee": ESTIMATE,
             "spread": MEASURED if spread_measured else ESTIMATE,
@@ -97,9 +124,15 @@ def forex_cost(
     spread_pips=None,
     slippage_pips=None,
     commission_pips=None,
+    entry_includes_half_spread=False,
 ):
     """
     Round-trip forex cost: spread + slippage + commission, in pips.
+
+    Units: `spread_pips` is the quoted spread in pips; `slippage_pips` is
+    PER SIDE (charged twice); `commission_pips` is the ROUND-TRIP total.
+    One pip = `pip_size(symbol)` in price. `risk_distance` is in price.
+    `entry_includes_half_spread` works as for crypto (no double count).
 
     The live bot has no spread data (`FOREX_SPREAD_PIPS` is None). Without
     a caller-supplied spread the figure is an ESTIMATE from config.
@@ -123,9 +156,12 @@ def forex_cost(
         commission_pips = config.SHADOW_FOREX_COMMISSION_PIPS
 
     pip = pip_size(symbol)
+    spread_cost_pips = float(spread_pips) * (
+        0.5 if entry_includes_half_spread else 1.0
+    )
+    slippage_total_pips = 2 * float(slippage_pips)
     total_pips = (
-        float(spread_pips) + 2 * float(slippage_pips)
-        + float(commission_pips)
+        spread_cost_pips + slippage_total_pips + float(commission_pips)
     )
     total = total_pips * pip
     cost_r = total / risk
@@ -138,6 +174,16 @@ def forex_cost(
         "total_cost_pips": round(total_pips, 4),
         "total_cost_price": round(total, 8),
         "cost_r": round(cost_r, 4),
+        "spread_r": round(spread_cost_pips * pip / risk, 4),
+        "slippage_r": round(slippage_total_pips * pip / risk, 4),
+        "commission_r": round(float(commission_pips) * pip / risk, 4),
+        "pip_size": pip,
+        "risk_distance": round(risk, 8),
+        "risk_pips": round(risk / pip, 3),
+        "entry_includes_half_spread": bool(entry_includes_half_spread),
+        "units": {"price": "quote per base, one round trip",
+                  "pips": "pips, one round trip",
+                  "r": "price cost / risk_distance"},
         "basis": {
             "spread": MEASURED if spread_measured else ESTIMATE,
             "slippage": MEASURED if slippage_given else ESTIMATE,
