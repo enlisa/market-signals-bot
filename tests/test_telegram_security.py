@@ -24,7 +24,7 @@ STUBS = ROOT / "tests" / "stubs"
 TOKEN = "123456789:AAFakeTokenValueForTestsOnly_abcdefghijk"
 
 COMMANDS = {"start", "status", "scan", "scanforex", "testforex", "users",
-            "performance"}
+            "performance", "export"}
 
 
 @pytest.fixture
@@ -642,6 +642,7 @@ def test_environment_variable_names_are_backward_compatible():
         "MANUAL_SCAN_COOLDOWN_SECONDS", "BACKTEST_DAYS",
         "ENTRY_MODEL", "ENTRY_VALIDITY_MINUTES_CRYPTO",
         "ENTRY_VALIDITY_MINUTES_FOREX",
+        "SHADOW_ENABLED", "CORRELATION_THRESHOLD",
     }
 
     assert existing <= names

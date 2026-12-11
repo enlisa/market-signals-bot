@@ -19,6 +19,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 
+import sqlite_readonly
 from signal_tracker import (
     _summarise,
     classify_signal,
@@ -44,8 +45,18 @@ def _parse(value):
 
 
 def open_read_only(path):
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    # Percent-encoded URI + proof of which file was opened: a '#', '?' or
+    # '%' in a folder name must not open (or create) a different file.
+    connection = sqlite3.connect(
+        sqlite_readonly.readonly_uri(path), uri=True)
     connection.row_factory = sqlite3.Row
+
+    try:
+        sqlite_readonly.verify_opened(connection, path)
+    except sqlite_readonly.OpenedDatabaseMismatch:
+        raise SystemExit(
+            "The opened database differs from the requested file; "
+            "nothing was read.") from None
 
     return connection
 

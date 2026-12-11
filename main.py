@@ -12,6 +12,7 @@ import asyncio
 import functools
 import json
 import logging
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone, timedelta
@@ -29,6 +30,7 @@ from telegram.ext import (
 
 import config
 import db
+import export_service
 from logging_utils import configure_logging
 
 from signal_engine import scan_market
@@ -130,6 +132,26 @@ def users_authorized(update):
     open: ADMIN_CHAT_IDS must be set and match.
     """
     return bool(admin_ids()) and is_authorized(update)
+
+
+def export_authorized(update):
+    """
+    /export sends historical data, so it is the strictest command: an
+    administrator must be configured, the SENDER's own user id must be in
+    ADMIN_CHAT_IDS (a group id in that list does not authorise its
+    members) and the command must come from a private chat.
+    """
+    allowed = admin_ids()
+    user = update.effective_user
+    chat = update.effective_chat
+
+    return bool(
+        allowed
+        and user is not None
+        and user.id in allowed
+        and chat is not None
+        and getattr(chat, "type", None) == "private"
+    )
 
 
 def track_activity(handler):
@@ -1046,6 +1068,188 @@ async def users_command(
     )
 
 
+EXPORT_COOLDOWN_SECONDS = 60
+EXPORT_USAGE = (
+    "Usage:\n"
+    "/export - CSV export of the signal history (zip)\n"
+    "/export db - the same plus a SQLite copy for analysis. The copy "
+    "excludes subscribers and user_activity and is NOT a restore backup."
+)
+SQLITE_COPY_CAPTION = (
+    "SQLite copy (gzip) for analysis. NOT a restore backup: subscribers "
+    "and user_activity are emptied in this copy only. Row counts of all "
+    "tables were verified against the source."
+)
+
+_export_state = {"last": {}, "busy": False}
+_export_clock = time.monotonic
+
+
+def export_audit(event, outcome, level=logging.INFO, **fields):
+    """
+    One audit line per export stage (start / success / failure) with a UTC
+    timestamp and the outcome. Only fixed, non-sensitive fields are ever
+    passed: never Telegram ids, tokens, paths or exception messages.
+    """
+    extra = "".join(f" {k}={v}" for k, v in fields.items())
+    logger.log(
+        level,
+        "EXPORT_AUDIT ts=%s event=%s outcome=%s%s",
+        datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        event, outcome, extra,
+    )
+
+
+async def export_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    """
+    Admin only, private chat only. Read-only: nothing in the database is
+    written, migrated or deleted, and /export is deliberately NOT wrapped
+    in track_activity (which writes to the database).
+    """
+    if not export_authorized(update):
+        await update.message.reply_text(NOT_AUTHORIZED_TEXT)
+        return
+
+    arguments = [
+        str(a).lower() for a in (getattr(context, "args", None) or [])
+    ]
+
+    if arguments not in ([], ["db"]):
+        await update.message.reply_text(EXPORT_USAGE)
+        return
+
+    user_id = update.effective_user.id
+    now = _export_clock()
+    last = _export_state["last"].get(user_id)
+
+    if _export_state["busy"]:
+        await update.message.reply_text(
+            "An export is already running. Try again in a moment.")
+        return
+
+    if last is not None and now - last < EXPORT_COOLDOWN_SECONDS:
+        await update.message.reply_text(
+            f"Please wait {int(EXPORT_COOLDOWN_SECONDS - (now - last)) + 1}"
+            " seconds before the next export.")
+        return
+
+    _export_state["busy"] = True
+    _export_state["last"][user_id] = now
+    kind = "csv+sqlite" if arguments else "csv"
+    export_audit("start", "started", kind=kind)
+
+    # Documents that really reached Telegram, and the one being sent when
+    # something fails. Used to report a PARTIAL delivery explicitly.
+    delivered = []
+    in_flight = None
+
+    try:
+        await update.message.reply_text("Preparing the export...")
+
+        def build(folder):
+            result = {"zip": export_service.export_signals_zip(
+                db.get_db_path(), folder)}
+
+            if arguments:
+                result["db"] = export_service.export_sqlite_copy(
+                    db.get_db_path(), folder)
+
+            return result
+
+        with tempfile.TemporaryDirectory(prefix="marketscope-export-") \
+                as folder:
+            result = await asyncio.to_thread(build, folder)
+            zipped = result["zip"]
+            rows = zipped["rows"]
+
+            # Everything is built and verified BEFORE the first upload.
+            in_flight = ("csv_zip", "CSV zip", zipped["path"].name)
+
+            with open(zipped["path"], "rb") as handle:
+                await update.message.reply_document(
+                    document=handle,
+                    filename=zipped["path"].name,
+                    caption=(
+                        "MarketScope signal history (CSV, read-only "
+                        f"snapshot). signals: {rows['tracked_signals']}, "
+                        f"events: {rows['signal_events']}. "
+                        f"sha256 {zipped['sha256'][:16]}..."
+                    ),
+                )
+
+            delivered.append(in_flight)
+            in_flight = None
+
+            if "db" in result:
+                copy = result["db"]
+                in_flight = (
+                    "sqlite_copy", "SQLite copy", copy["path"].name)
+
+                with open(copy["path"], "rb") as handle:
+                    await update.message.reply_document(
+                        document=handle,
+                        filename=copy["path"].name,
+                        caption=(
+                            f"{SQLITE_COPY_CAPTION} "
+                            f"sha256 {copy['sha256'][:16]}..."
+                        ),
+                    )
+
+                delivered.append(in_flight)
+                in_flight = None
+
+        export_audit(
+            "success", "delivered", kind=kind,
+            signals=rows["tracked_signals"],
+            events=rows["signal_events"],
+            counts_verified=("db" in result),
+        )
+
+    except Exception as exc:
+        if delivered and in_flight:
+            # Part of the export reached the admin: never "success", never
+            # a plain "failed" either. Say exactly what was delivered and
+            # which file is unconfirmed (an upload that raised, e.g. on a
+            # timeout, may still have reached Telegram). File names are
+            # timestamps only (no paths or ids).
+            missing = in_flight[1:]
+            export_audit(
+                "failure", "partial", level=logging.ERROR, kind=kind,
+                delivered=",".join(d[0] for d in delivered),
+                delivery_unconfirmed=in_flight[0],
+                error_type=type(exc).__name__,
+            )
+            await update.message.reply_text(
+                "Export PARTIAL: the export did not complete.\n"
+                + "".join(
+                    f"Delivered: {d[1]} ({d[2]})\n" for d in delivered)
+                + f"{missing[0]} ({missing[1]}) may not have been "
+                "delivered: the upload failed or timed out, so check "
+                "this chat before retrying.\n"
+                + "If it is missing, use /export db again after the "
+                "cooldown. See the server log."
+            )
+
+        elif isinstance(exc, export_service.ExportError):
+            # ExportError messages are fixed, safe strings.
+            export_audit("failure", "refused", level=logging.WARNING,
+                         kind=kind, reason=f'"{exc}"')
+            await update.message.reply_text(f"Export failed: {exc}")
+
+        else:
+            # Only the exception class: its message could hold anything.
+            export_audit("failure", "error", level=logging.ERROR,
+                         kind=kind, error_type=type(exc).__name__)
+            await update.message.reply_text(
+                "Export failed. See the server log.")
+
+    finally:
+        _export_state["busy"] = False
+
+
 async def status_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1394,6 +1598,11 @@ def main():
 
     application.add_handler(
         CommandHandler("users", track_activity(users_command))
+    )
+
+    # Not wrapped in track_activity: /export must not write to the database.
+    application.add_handler(
+        CommandHandler("export", export_command)
     )
 
     application.add_error_handler(error_handler)

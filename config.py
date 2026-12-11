@@ -223,3 +223,46 @@ TWELVE_DATA_MAX_PER_MINUTE = _env_int("TWELVE_DATA_MAX_PER_MINUTE", 8)
 HTTP_MAX_ATTEMPTS = _env_int("HTTP_MAX_ATTEMPTS", 4)
 HTTP_BASE_DELAY = _env_float("HTTP_BASE_DELAY", 1.0)
 HTTP_MAX_DELAY = _env_float("HTTP_MAX_DELAY", 30.0)
+
+
+# =========================================================
+# SHADOW RESEARCH (never affects public signals)
+# =========================================================
+#
+# The shadow ledger records every valid candidate, including those the
+# public Quality Score threshold rejects, together with regime, structure,
+# entry-quality, exposure and cost context. Nothing here changes a public
+# decision, and shadow rows are never sent to Telegram.
+
+SHADOW_ENABLED = _env_bool("SHADOW_ENABLED", True)
+SHADOW_STRATEGY_VERSION = "legacy-v1"
+SHADOW_MODULE_VERSION = 1
+
+# Market regime (closed candles only). All thresholds are research
+# defaults, not calibrated on data.
+REGIME_LOOKBACK = 20
+REGIME_ATR_BASELINE = 100
+REGIME_HIGH_VOL_ATR_RATIO = 2.0
+REGIME_TREND_EFFICIENCY = 0.35
+REGIME_RANGE_EFFICIENCY = 0.20
+REGIME_MIN_EMA_GAP_ATR = 0.5
+
+# Market structure: a pivot needs this many candles on each side and is
+# only known once the right-hand candles have closed.
+STRUCTURE_PIVOT_STRENGTH = 3
+
+# Entry quality
+ENTRY_MAX_EXTENSION_ATR = 1.5
+ENTRY_LATE_RUN_CANDLES = 5
+
+# Correlation (computed from candle data, never invented)
+CORRELATION_THRESHOLD = _env_float("CORRELATION_THRESHOLD", 0.7)
+CORRELATION_MIN_BARS = 60
+CORRELATION_WINDOW_MINUTES = 15
+
+# Shadow cost ESTIMATES (not measured exchange or broker data)
+SHADOW_CRYPTO_SPREAD_RATE = 0.0001
+SHADOW_CRYPTO_SLIPPAGE_RATE = 0.0005
+SHADOW_FOREX_SPREAD_PIPS = 1.0
+SHADOW_FOREX_SLIPPAGE_PIPS = 0.2
+SHADOW_FOREX_COMMISSION_PIPS = 0.0

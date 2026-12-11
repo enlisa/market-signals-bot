@@ -7,6 +7,7 @@ import pandas as pd
 import config
 from market_data import get_market_data
 from indicators import calculate_indicators
+import shadow_ledger
 
 
 logger = logging.getLogger("MarketScope.Crypto")
@@ -477,6 +478,21 @@ def analyze_symbol(symbol):
         )
 
         score = quality["score"]
+
+        # Shadow research only: records the candidate (also when the
+        # threshold below rejects it). Never raises, never alters the
+        # result, never sends anything.
+        shadow_ledger.observe_candidate(
+            market="CRYPTO",
+            symbol=symbol,
+            direction=direction,
+            price=price,
+            atr=atr,
+            quality=quality,
+            frames={"15m": data_15m, "5m": data_5m, "1m": data_1m},
+            candle_time=pd.Timestamp(latest_1m["open_time"]).isoformat(),
+            min_score=MIN_SCORE,
+        )
 
         logger.info(
             "%s %s quality score: %s/100",
