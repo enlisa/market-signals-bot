@@ -686,3 +686,23 @@ def test_full_report_is_reproducible(world, tmp_path, monkeypatch):
 def test_backfill_option_needs_candle_files(world, tmp_path):
     with pytest.raises(sv.ValidationError):
         sv.run_validation(world["db"], tmp_path / "empty", backfill=True)
+
+
+def test_market_option_gives_a_separate_report(world):
+    crypto = sv.run_validation(world["db"], world["candles"],
+                               market="CRYPTO")
+    forex = sv.run_validation(world["db"], world["candles"],
+                              market="FOREX")
+    assert crypto["market_scope"] == "CRYPTO"
+    assert set(crypto["published_signals"]) == {"CRYPTO"}
+    assert set(forex["published_signals"]) == {"FOREX"}
+    assert {i["market"] for i in
+            crypto["historical_validation"]["issues"]} == {"CRYPTO"}
+    assert {i["market"] for i in
+            forex["historical_validation"]["issues"]} == {"FOREX"}
+    assert crypto["historical_validation"]["summary"]["signals"] == 8
+    assert forex["historical_validation"]["summary"]["signals"] == 1
+    assert crypto["input"]["unchanged"] and forex["input"]["unchanged"]
+
+    with pytest.raises(sv.ValidationError):
+        sv.run_validation(world["db"], world["candles"], market="FX")

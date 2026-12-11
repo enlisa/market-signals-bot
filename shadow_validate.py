@@ -571,9 +571,13 @@ def validate_signal(row, store, events):
     return issues, record
 
 
-def validate_signals(conn, store):
+def validate_signals(conn, store, market=None):
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM tracked_signals ORDER BY id")]
+
+    if market:
+        rows = [r for r in rows if str(r["market"]).upper() == market]
+
     events = {}
 
     for event in conn.execute(
@@ -639,11 +643,15 @@ def validate_signals(conn, store):
 # Published signals (stored reality), per market and entry mode
 # ---------------------------------------------------------------------
 
-def published_summary(conn, validation):
+def published_summary(conn, validation, market=None):
     groups = {}
 
     for raw in conn.execute("SELECT * FROM tracked_signals ORDER BY id"):
         row = dict(raw)
+
+        if market and str(row["market"]).upper() != market:
+            continue
+
         cls, _ = stored_class(row)
 
         if cls is None:
@@ -765,7 +773,12 @@ def _display(symbol, market):
 # ---------------------------------------------------------------------
 
 def run_validation(db_path, candles_dir, backfill=False, step_minutes=5,
-                   days=None, execution="MODEL"):
+                   days=None, execution="MODEL", market=None):
+    market = str(market).upper() if market else None
+
+    if market not in (None, "CRYPTO", "FOREX"):
+        raise ValidationError("market must be CRYPTO or FOREX")
+
     db_path = Path(db_path).resolve()
 
     if not db_path.is_file():
@@ -778,8 +791,13 @@ def run_validation(db_path, candles_dir, backfill=False, step_minutes=5,
     try:
         facts = check_database(conn)
         store = CandleStore(candles_dir)
-        validation = validate_signals(conn, store)
-        published = published_summary(conn, validation)
+
+        if market:
+            store.frames = {k: v for k, v in store.frames.items()
+                            if k[0] == market}
+
+        validation = validate_signals(conn, store, market)
+        published = published_summary(conn, validation, market)
     finally:
         conn.close()
 
@@ -797,6 +815,7 @@ def run_validation(db_path, candles_dir, backfill=False, step_minutes=5,
     validation = {k: v for k, v in validation.items()
                   if not k.startswith("_")}
     return {
+        "market_scope": market or "BOTH (reported separately)",
         "input": {
             "database": db_path.name, "open_mode": mode,
             "sha256_before": before, "sha256_after": after,
@@ -908,12 +927,15 @@ def main(argv=None):
     parser.add_argument("--days", type=int, default=None)
     parser.add_argument("--execution", choices=sim.EXECUTION_MODELS,
                         default="MODEL")
+    parser.add_argument("--market", choices=["CRYPTO", "FOREX"],
+                        help="restrict the run to one market (separate "
+                        "report); default runs both, never pooled")
     args = parser.parse_args(argv)
 
     try:
         report = run_validation(
             args.db, args.candles_dir, args.backfill, args.step_minutes,
-            args.days, args.execution)
+            args.days, args.execution, args.market)
     except ValidationError as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return 2
