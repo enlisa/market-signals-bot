@@ -42,6 +42,7 @@ import config
 import cost_model
 import shadow_report
 import shadow_simulator as sim
+import sqlite_readonly
 import signal_tracker
 
 ONE_MINUTE = pd.Timedelta(minutes=1)
@@ -112,11 +113,21 @@ def open_readonly(path):
 
     for mode, query in order:
         try:
-            conn = sqlite3.connect(f"file:{path}?{query}", uri=True)
+            # The path is percent-encoded: '#', '?', '%' ... in a folder
+            # name must not change which file SQLite opens.
+            conn = sqlite3.connect(
+                sqlite_readonly.readonly_uri(path, query), uri=True)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
             conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+            sqlite_readonly.verify_opened(conn, path)
             return conn, mode
+        except sqlite_readonly.OpenedDatabaseMismatch:
+            # Never fall back to the other mode: the encoding itself is
+            # wrong, so nothing opened here can be trusted.
+            raise ValidationError(
+                "the opened database differs from the requested file") \
+                from None
         except sqlite3.Error as error:
             last = error
 
