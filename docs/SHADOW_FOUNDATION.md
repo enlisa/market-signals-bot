@@ -12,7 +12,12 @@ the entry gate is stored in `shadow_candidates`, whether the threshold then
 rejects it (`score_passed=0`, `rejection_reason`) or accepts it.
 
 The hook never raises, never alters the return value and never sends
-anything. `SHADOW_ENABLED=false` switches it off completely.
+anything. It is **OFF by default**: it only runs when `SHADOW_ENABLED` is
+explicitly set to a true value (`1`, `true`, `yes`, `on`). The ledger writes
+to the same database as the live signals and has no retention policy yet, so
+it must stay disabled in production until a separate explicit approval and a
+retention policy exist. The isolated test service sets `SHADOW_ENABLED=true`
+explicitly.
 
 ## Modules (all independent, none imported by main, notifications, tracker or db)
 
@@ -43,7 +48,7 @@ entry quality on the 1m frame (recorded in each JSON under `timeframe`).
 
 ## Configuration (`config.py`)
 
-`SHADOW_ENABLED` (env, default true), `CORRELATION_THRESHOLD` (env, default
+`SHADOW_ENABLED` (env, default **false**; the test service sets it to true), `CORRELATION_THRESHOLD` (env, default
 0.7), plus research constants for regime, structure, entry quality and the
 cost ESTIMATES. None are calibrated on data.
 

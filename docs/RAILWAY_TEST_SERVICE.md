@@ -17,9 +17,10 @@ the production service. PAPER TRADING ONLY.
 | `TELEGRAM_BOT_TOKEN` | the TEST bot's own token, typed in Railway only |
 | `DATABASE_PATH` | `/app/data/signals.db` |
 | `ADMIN_CHAT_IDS` | your numeric Telegram user id (needed for `/export`) |
+| `SHADOW_ENABLED` | `true` (explicit; the code default is off). TEST service only: never set it on production |
 | `TWELVE_DATA_API_KEY` | leave unset (Forex is skipped) or use a separate test key |
 
-Do not copy variables from production, do not use Shared Variables or
+Production keeps `SHADOW_ENABLED` unset (off). Do not copy variables from production, do not use Shared Variables or
 `${{...}}` references to another service, and do not set strategy variables.
 
 ## Isolation checklist

@@ -43,6 +43,7 @@ New, all optional (defaults in `config.py`):
 | `TWELVE_DATA_MAX_PER_MINUTE` | `8` | Client-side request limiter |
 | `HTTP_MAX_ATTEMPTS`, `HTTP_BASE_DELAY`, `HTTP_MAX_DELAY` | `4`, `1.0`, `30.0` | Retry/backoff |
 | `MANUAL_SCAN_COOLDOWN_SECONDS` | `60` | Minimum gap between manual scans |
+| `SHADOW_ENABLED` | `false` | Shadow research ledger (writes to the same database). Off unless set to a true value; only the isolated test service enables it |
 | `BACKTEST_DAYS` | `7` | Backtest window |
 
 ## Start command

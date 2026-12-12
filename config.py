@@ -234,7 +234,12 @@ HTTP_MAX_DELAY = _env_float("HTTP_MAX_DELAY", 30.0)
 # entry-quality, exposure and cost context. Nothing here changes a public
 # decision, and shadow rows are never sent to Telegram.
 
-SHADOW_ENABLED = _env_bool("SHADOW_ENABLED", True)
+# OFF unless SHADOW_ENABLED is set to a true value. The ledger writes to the
+# same database as the live signals, so it must never be switched on by a
+# deployment that simply did not mention it. The isolated TEST service sets
+# SHADOW_ENABLED=true explicitly; production activation needs a separate
+# explicit approval and a retention policy.
+SHADOW_ENABLED = _env_bool("SHADOW_ENABLED", False)
 SHADOW_STRATEGY_VERSION = "legacy-v1"
 SHADOW_MODULE_VERSION = 1
 
