@@ -8,6 +8,7 @@ Start command (unchanged): python main.py
 """
 
 import os
+import sys
 import asyncio
 import functools
 import json
@@ -1069,6 +1070,12 @@ async def users_command(
 
 
 EXPORT_COOLDOWN_SECONDS = 60
+
+# Telegram upload limits for the export documents (seconds). Explicit so a
+# stalled upload ends in a reported PARTIAL/failed export instead of hanging
+# with the "busy" flag set. The outer limit is a hard stop on top of them.
+EXPORT_UPLOAD_TIMEOUT_SECONDS = 120
+EXPORT_UPLOAD_HARD_LIMIT_SECONDS = 150
 EXPORT_USAGE = (
     "Usage:\n"
     "/export - CSV export of the signal history (zip)\n"
@@ -1100,6 +1107,39 @@ def export_audit(event, outcome, level=logging.INFO, **fields):
     )
 
 
+async def _safe_reply(message, text):
+    """
+    Send a text reply without ever raising. The export has already been
+    audited by the time a status reply is sent, so a Telegram error while
+    replying must not turn into an unhandled exception in the handler.
+    Only the exception CLASS is logged (its message could hold anything).
+    """
+    try:
+        await message.reply_text(text)
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Export reply could not be sent (%s).", type(exc).__name__)
+        return False
+
+
+async def _send_export_document(message, handle, filename, caption):
+    timeout = EXPORT_UPLOAD_TIMEOUT_SECONDS
+
+    await asyncio.wait_for(
+        message.reply_document(
+            document=handle,
+            filename=filename,
+            caption=caption,
+            read_timeout=timeout,
+            write_timeout=timeout,
+            connect_timeout=timeout,
+            pool_timeout=timeout,
+        ),
+        timeout=EXPORT_UPLOAD_HARD_LIMIT_SECONDS,
+    )
+
+
 async def export_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1109,8 +1149,17 @@ async def export_command(
     written, migrated or deleted, and /export is deliberately NOT wrapped
     in track_activity (which writes to the database).
     """
+    # An edited message has no `update.message`; the effective message is
+    # whichever one the update carries. With none at all there is nobody to
+    # answer, so do nothing (and never touch the busy flag or the cooldown).
+    message = (getattr(update, "effective_message", None)
+               or getattr(update, "message", None))
+
+    if message is None:
+        return
+
     if not export_authorized(update):
-        await update.message.reply_text(NOT_AUTHORIZED_TEXT)
+        await _safe_reply(message, NOT_AUTHORIZED_TEXT)
         return
 
     arguments = [
@@ -1118,7 +1167,7 @@ async def export_command(
     ]
 
     if arguments not in ([], ["db"]):
-        await update.message.reply_text(EXPORT_USAGE)
+        await _safe_reply(message, EXPORT_USAGE)
         return
 
     user_id = update.effective_user.id
@@ -1126,12 +1175,13 @@ async def export_command(
     last = _export_state["last"].get(user_id)
 
     if _export_state["busy"]:
-        await update.message.reply_text(
-            "An export is already running. Try again in a moment.")
+        await _safe_reply(
+            message, "An export is already running. Try again in a moment.")
         return
 
     if last is not None and now - last < EXPORT_COOLDOWN_SECONDS:
-        await update.message.reply_text(
+        await _safe_reply(
+            message,
             f"Please wait {int(EXPORT_COOLDOWN_SECONDS - (now - last)) + 1}"
             " seconds before the next export.")
         return
@@ -1147,7 +1197,7 @@ async def export_command(
     in_flight = None
 
     try:
-        await update.message.reply_text("Preparing the export...")
+        await _safe_reply(message, "Preparing the export...")
 
         def build(folder):
             result = {"zip": export_service.export_signals_zip(
@@ -1159,9 +1209,24 @@ async def export_command(
 
             return result
 
-        with tempfile.TemporaryDirectory(prefix="marketscope-export-") \
-                as folder:
-            result = await asyncio.to_thread(build, folder)
+        # ignore_cleanup_errors exists from Python 3.10: a failure to delete
+        # the temporary folder must never turn a delivered export into
+        # "failed".
+        cleanup = ({"ignore_cleanup_errors": True}
+                   if sys.version_info >= (3, 10) else {})
+
+        with tempfile.TemporaryDirectory(
+                prefix="marketscope-export-", **cleanup) as folder:
+            worker = asyncio.ensure_future(asyncio.to_thread(build, folder))
+
+            try:
+                result = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # Let the worker thread finish before the temporary folder
+                # is removed underneath it, then propagate the cancellation.
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
+
             zipped = result["zip"]
             rows = zipped["rows"]
 
@@ -1169,15 +1234,12 @@ async def export_command(
             in_flight = ("csv_zip", "CSV zip", zipped["path"].name)
 
             with open(zipped["path"], "rb") as handle:
-                await update.message.reply_document(
-                    document=handle,
-                    filename=zipped["path"].name,
-                    caption=(
-                        "MarketScope signal history (CSV, read-only "
-                        f"snapshot). signals: {rows['tracked_signals']}, "
-                        f"events: {rows['signal_events']}. "
-                        f"sha256 {zipped['sha256'][:16]}..."
-                    ),
+                await _send_export_document(
+                    message, handle, zipped["path"].name,
+                    "MarketScope signal history (CSV, read-only "
+                    f"snapshot). signals: {rows['tracked_signals']}, "
+                    f"events: {rows['signal_events']}. "
+                    f"sha256 {zipped['sha256'][:16]}...",
                 )
 
             delivered.append(in_flight)
@@ -1189,13 +1251,10 @@ async def export_command(
                     "sqlite_copy", "SQLite copy", copy["path"].name)
 
                 with open(copy["path"], "rb") as handle:
-                    await update.message.reply_document(
-                        document=handle,
-                        filename=copy["path"].name,
-                        caption=(
-                            f"{SQLITE_COPY_CAPTION} "
-                            f"sha256 {copy['sha256'][:16]}..."
-                        ),
+                    await _send_export_document(
+                        message, handle, copy["path"].name,
+                        f"{SQLITE_COPY_CAPTION} "
+                        f"sha256 {copy['sha256'][:16]}...",
                     )
 
                 delivered.append(in_flight)
@@ -1207,6 +1266,16 @@ async def export_command(
             events=rows["signal_events"],
             counts_verified=("db" in result),
         )
+
+    except asyncio.CancelledError:
+        # Bot shutdown or task cancellation mid-export. Not an error of the
+        # export itself, but it must be audited and never look like success.
+        export_audit(
+            "failure", "cancelled", level=logging.WARNING, kind=kind,
+            delivered=",".join(d[0] for d in delivered) or "none",
+            delivery_unconfirmed=in_flight[0] if in_flight else "none",
+        )
+        raise
 
     except Exception as exc:
         if delivered and in_flight:
@@ -1222,7 +1291,8 @@ async def export_command(
                 delivery_unconfirmed=in_flight[0],
                 error_type=type(exc).__name__,
             )
-            await update.message.reply_text(
+            await _safe_reply(
+                message,
                 "Export PARTIAL: the export did not complete.\n"
                 + "".join(
                     f"Delivered: {d[1]} ({d[2]})\n" for d in delivered)
@@ -1237,14 +1307,13 @@ async def export_command(
             # ExportError messages are fixed, safe strings.
             export_audit("failure", "refused", level=logging.WARNING,
                          kind=kind, reason=f'"{exc}"')
-            await update.message.reply_text(f"Export failed: {exc}")
+            await _safe_reply(message, f"Export failed: {exc}")
 
         else:
             # Only the exception class: its message could hold anything.
             export_audit("failure", "error", level=logging.ERROR,
                          kind=kind, error_type=type(exc).__name__)
-            await update.message.reply_text(
-                "Export failed. See the server log.")
+            await _safe_reply(message, "Export failed. See the server log.")
 
     finally:
         _export_state["busy"] = False

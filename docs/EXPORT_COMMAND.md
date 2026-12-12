@@ -62,6 +62,7 @@ Every export writes lines to the server log (never to Telegram):
     EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=refused   kind=... reason="<fixed message>"
     EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=error     kind=... error_type=<ExceptionClass>
     EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=partial   kind=csv+sqlite delivered=csv_zip delivery_unconfirmed=sqlite_copy error_type=<ExceptionClass>
+    EXPORT_AUDIT ts=<UTC ISO> event=failure outcome=cancelled kind=... delivered=... delivery_unconfirmed=...
 
 ## Partial delivery
 
@@ -89,3 +90,24 @@ without ids or paths.
     gunzip marketscope-backup-*.db.gz && sqlite3 marketscope-backup-*.db "PRAGMA integrity_check"
 
 The copy can be used directly with `shadow_validate.py --db`.
+
+## Robustness details
+
+* **Replies never raise.** Status replies go through a wrapper that logs only
+  the exception class if Telegram rejects them; the audit line is written
+  first, so the outcome is recorded either way.
+* **Edited messages.** The handler answers through the update's effective
+  message; an update with no message at all is ignored (no cooldown is used,
+  nothing is exported).
+* **Row counts.** Besides the rows read for the CSV, the manifest records
+  `source_row_count`, an independent `COUNT(*)` taken in the same read
+  transaction. A difference refuses the export and verification re-checks it.
+* **Uploads.** Each upload has explicit read/write/connect/pool timeouts
+  (120 s) and a hard 150 s limit. A stalled upload ends as a reported failure
+  (or PARTIAL if the first file already arrived). How Telegram itself behaves
+  on a real timeout has not been tested against the real service.
+* **Cancellation.** If the bot stops mid-export, the build thread is allowed to
+  finish before the temporary folder is removed, the event is audited as
+  `outcome=cancelled`, and the busy flag is released. Temporary-folder cleanup
+  errors cannot turn a delivered export into a failure.
+

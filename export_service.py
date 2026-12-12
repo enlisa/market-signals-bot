@@ -106,6 +106,11 @@ def _tables(conn):
         "SELECT name FROM sqlite_master WHERE type='table'")}
 
 
+def _count(conn, table):
+    """Independent row count, taken in the same read transaction."""
+    return conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+
+
 def _columns(conn, table):
     return [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
 
@@ -169,10 +174,19 @@ def export_signals_zip(db_path, dest_dir, now=None):
             columns = _columns(conn, table)
             rows = conn.execute(
                 f"SELECT * FROM {table} ORDER BY id").fetchall()
+            source_count = _count(conn, table)
+
+            # Independent cross-check: the rows exported must equal the
+            # table's own COUNT(*) inside the same snapshot.
+            if len(rows) != source_count:
+                raise ExportError(
+                    "Export verification failed (source row count).")
+
             data = _csv_bytes(columns, rows)
             files[f"{table}.csv"] = data
             manifest_tables[table] = {
                 "file": f"{table}.csv", "rows": len(rows),
+                "source_row_count": source_count,
                 "columns": columns, "sha256": _sha256_bytes(data),
             }
 
@@ -236,6 +250,11 @@ def verify_zip(path, manifest):
 
             if lines[0] != info["columns"] or len(lines) - 1 != info["rows"]:
                 raise ExportError("Export verification failed (rows).")
+
+            # The table's own COUNT(*), when recorded, must match too.
+            if info.get("source_row_count", info["rows"]) != len(lines) - 1:
+                raise ExportError(
+                    "Export verification failed (source row count).")
 
 
 def _row_counts(conn):
