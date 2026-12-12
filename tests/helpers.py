@@ -12,8 +12,13 @@ def make_1m(n=15000, seed=0, drift=0.00002, vol=0.0004, base=100.0,
     # TEST_CLOCK_SHIFT_MIN moves the data back in time so the suite can be
     # run at every minute-of-quarter-hour alignment (default 0).
     shift = int(os.environ.get("TEST_CLOCK_SHIFT_MIN", "0"))
-    end = end or (pd.Timestamp.now(tz="UTC").floor("min")
-                  - pd.Timedelta(minutes=1 + shift))
+    # TEST_PINNED_NOW (set once per test by conftest) keeps the candle clock
+    # identical across repeated calls inside one test; without it a test that
+    # builds the same data twice could straddle a minute boundary and fail
+    # intermittently.
+    pinned = os.environ.get("TEST_PINNED_NOW")
+    now = pd.Timestamp(pinned) if pinned else pd.Timestamp.now(tz="UTC")
+    end = end or (now.floor("min") - pd.Timedelta(minutes=1 + shift))
     idx = pd.date_range(end=end, periods=n, freq="1min")
     returns = rng.normal(drift, vol, n)
     close = base * np.exp(np.cumsum(returns))
