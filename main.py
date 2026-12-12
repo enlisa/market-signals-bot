@@ -127,6 +127,20 @@ def is_authorized(update):
     return bool(ids & allowed)
 
 
+def admin_id_counts():
+    """
+    (user ids, group ids) configured in ADMIN_CHAT_IDS, as COUNTS only.
+    A Telegram user id is positive and a group/channel id negative; a group
+    id never authorises anyone (only the sender's user id does), so
+    admin_group_ids > 0 flags a configuration worth correcting. The id
+    values themselves are never returned or logged.
+    """
+    ids = admin_ids() or ()
+    users = sum(1 for i in ids if i > 0)
+    groups = sum(1 for i in ids if i < 0)
+    return users, groups
+
+
 def users_authorized(update):
     """
     /users shows user statistics, so unlike the scan commands it is never
@@ -1737,13 +1751,16 @@ def main():
     logger.info(
         "Startup diagnostics: telegram_bot_id=%s database_path=%s "
         "database_path_absolute=%s forex_api_key_configured=%s "
-        "admin_ids_configured=%s shadow_enabled=%s (public bot id only; "
-        "no token or key is ever logged)",
+        "admin_ids_configured=%s admin_user_ids=%s admin_group_ids=%s "
+        "shadow_enabled=%s (public bot id only; counts only for admin "
+        "ids; no token, key or id value is ever logged)",
         public_bot_id(TELEGRAM_TOKEN) or "unavailable",
         db.get_db_path(),
         db.get_db_path().is_absolute(),
         bool(TWELVE_DATA_API_KEY),
         bool(admin_ids()),
+        admin_id_counts()[0],
+        admin_id_counts()[1],
         bool(config.SHADOW_ENABLED),
     )
     logger.info(
