@@ -38,6 +38,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -55,6 +56,10 @@ BEGIN = "===== VALIDATION REPORT BEGIN ====="
 END = "===== VALIDATION REPORT END ====="
 WATCH_SECONDS = 2.0
 REPORT_LINE_LIMIT = 80
+STATUS_FILE = "STATUS.json"
+REPORT_TMP = "report_tmp"          # only ever a work-in-progress folder
+REPORT_DIR = "report"              # exists ONLY for a COMPLETE run
+REPORT_INCOMPLETE = "report_INCOMPLETE"
 
 
 class Refused(Exception):
@@ -108,8 +113,13 @@ class Watcher(threading.Thread):
     def check(self):
         current = {}
 
-        for path in candle_files(self.candles_dir):
-            current[path.name] = signature(path)
+        try:
+            for path in candle_files(self.candles_dir):
+                current[path.name] = signature(path)
+        except Exception:
+            # a file vanished or the folder became unreadable: not "fine"
+            self.changed = ["<candle folder unreadable or file removed>"]
+            return False
 
         if current != self.expected:
             self.changed = sorted(
@@ -128,6 +138,36 @@ class Watcher(threading.Thread):
 
     def stop(self):
         self._halt.set()
+
+
+def write_status(run_dir, status, **extra):
+    """
+    Durable run state, replaced atomically. The run folder is only a valid
+    result when STATUS.json says COMPLETE and `report/` exists; RUNNING that
+    nobody is working on any more means the run was interrupted.
+    """
+    record = {"status": status,
+              "updated_utc": datetime.now(timezone.utc).isoformat(), **extra}
+    run_dir = Path(run_dir)
+    temp = run_dir / (STATUS_FILE + ".tmp")
+    temp.write_text(json.dumps(record, indent=2, sort_keys=True))
+    os.replace(temp, run_dir / STATUS_FILE)
+
+
+def quarantine_partial_report(run_dir):
+    """Rename a work-in-progress report so it cannot pass for a result."""
+    work = Path(run_dir) / REPORT_TMP
+
+    if work.exists():
+        target = Path(run_dir) / REPORT_INCOMPLETE
+
+        if target.exists():
+            return None
+
+        os.replace(work, target)
+        return target
+
+    return None
 
 
 def default_on_change(names):
@@ -240,7 +280,7 @@ def tree(root):
 
 
 def build_summary(run_dir, before, after, files, entries, args, seconds):
-    lines = [BEGIN,
+    lines = [BEGIN, "STATUS: COMPLETE",
              f"market {args.market} | step {args.step_minutes} min | "
              f"days {args.days or 'all'} | execution {args.execution} | "
              f"{seconds:.0f} s",
@@ -258,7 +298,7 @@ def build_summary(run_dir, before, after, files, entries, args, seconds):
     created = tree(run_dir)
     lines.append("files created: " + ", ".join(
         f"{n} ({s} B)" for n, s in created.items()))
-    report = Path(run_dir) / "report" / "report.md"
+    report = Path(run_dir) / REPORT_DIR / "report.md"
 
     if report.exists():
         body = report.read_text().splitlines()
@@ -307,12 +347,30 @@ def main(argv=None, environ=None, candles_dir=None, work_root=None,
     before = snapshot(candles_dir)
     run_dir.mkdir(parents=True)
     (run_dir / "tmp").mkdir()
+    hashes = {n: v[0] for n, v in before.items()}
+    write_status(run_dir, "RUNNING", candle_sha256_before=hashes)
+
+    def stop_now(names):
+        # Called by the watcher thread right before the process is killed
+        # (os._exit): leave an unmistakable record first. Best effort; if
+        # even this fails STATUS.json still says RUNNING, i.e. not complete.
+        try:
+            quarantine_partial_report(run_dir)
+            write_status(run_dir, "CANDLES_CHANGED", exit_code=EXIT_CHANGED,
+                         changed=names, candle_sha256_before=hashes)
+        except Exception:
+            pass
+
+        shutil.rmtree(run_dir / "tmp", ignore_errors=True)
+
+        on_change(names)
+
     started = clock()
-    watcher = Watcher(candles_dir, before, on_change)
+    watcher = Watcher(candles_dir, before, stop_now)
     watcher.start()
     previous_tmp = tempfile.tempdir
     tempfile.tempdir = str(run_dir / "tmp")
-    code = EXIT_OK
+    code, failure = EXIT_OK, None
 
     try:
         empty_db = run_dir / "empty.db"
@@ -332,9 +390,10 @@ def main(argv=None, environ=None, candles_dir=None, work_root=None,
                 step_minutes=args.step_minutes, days=args.days,
                 execution=args.execution, market=args.market)
 
-        shadow_validate.write_outputs(result, run_dir / "report")
+        shadow_validate.write_outputs(result, run_dir / REPORT_TMP)
     except Exception as error:
-        print(f"FAILED: {type(error).__name__}: {error}", file=sys.stderr)
+        failure = f"{type(error).__name__}: {error}"
+        print(f"FAILED: {failure}", file=sys.stderr)
         code = EXIT_FAILED
     finally:
         logging.disable(logging.NOTSET)
@@ -346,16 +405,38 @@ def main(argv=None, environ=None, candles_dir=None, work_root=None,
         except OSError:
             pass
 
+    # Integrity is checked whether or not the engine succeeded.
     after = snapshot(candles_dir)
+    changed = before != after or bool(watcher.changed)
 
-    if before != after or watcher.changed:
+    if changed:
+        quarantine_partial_report(run_dir)
+        write_status(run_dir, "CANDLES_CHANGED", exit_code=EXIT_CHANGED,
+                     candle_sha256_before=hashes,
+                     candle_sha256_after={n: v[0] for n, v in after.items()})
         print("CANDLE FILES CHANGED: stopping, report withheld.",
               file=sys.stderr)
         return EXIT_CHANGED
 
+    if code != EXIT_OK:
+        quarantine_partial_report(run_dir)
+        write_status(run_dir, "FAILED", exit_code=code, reason=failure,
+                     candle_sha256_before=hashes, candles_unchanged=True)
+        print("\n".join([
+            BEGIN, "STATUS: FAILED - there is NO valid report for this run",
+            f"reason: {failure}", "candle files unchanged: True",
+            f"run folder: {run_dir.name} (see STATUS.json)", END]))
+        return code
+
+    # COMPLETE is written last, after the report is in its final place.
+    os.replace(run_dir / REPORT_TMP, run_dir / REPORT_DIR)
+    write_status(run_dir, "COMPLETE", exit_code=EXIT_OK,
+                 candle_sha256_before=hashes,
+                 candle_sha256_after={n: v[0] for n, v in after.items()},
+                 candles_unchanged=True)
     print(build_summary(run_dir, before, after, files, entries, args,
                         clock() - started))
-    return code
+    return EXIT_OK
 
 
 if __name__ == "__main__":
