@@ -159,6 +159,12 @@ def track_activity(handler):
     """Record that a private-chat user used a command, then run it."""
     @functools.wraps(handler)
     async def wrapper(update, context):
+        # An edited command arrives with no `update.message`; every wrapped
+        # handler answers through it, so such an update is ignored here
+        # instead of raising AttributeError inside the handler.
+        if getattr(update, "message", None) is None:
+            return None
+
         try:
             chat = update.effective_chat
             user = update.effective_user
