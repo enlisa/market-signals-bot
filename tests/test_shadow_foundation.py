@@ -789,9 +789,33 @@ def test_only_the_two_engines_import_the_ledger():
     ]
 
 
+# The ONLY mention of "shadow" allowed in main.py: the startup diagnostics
+# log line reports whether the ledger is enabled (a boolean, written to the
+# server log, never to Telegram). No import, handler or message may use it.
+ALLOWED_MAIN_SHADOW_FRAGMENTS = (
+    "shadow_enabled=%s",
+    "bool(config.SHADOW_ENABLED)",
+)
+
+
 def test_no_telegram_command_exposes_the_ledger():
-    for name in ("main.py", "notifications.py"):
-        assert "shadow" not in (ROOT / name).read_text().lower(), name
+    assert "shadow" not in (ROOT / "notifications.py").read_text().lower()
+
+    text = (ROOT / "main.py").read_text()
+
+    for fragment in ALLOWED_MAIN_SHADOW_FRAGMENTS:
+        assert text.count(fragment) == 1, fragment
+        text = text.replace(fragment, "")
+
+    assert "shadow" not in text.lower(), \
+        "main.py may only log the shadow_enabled flag at startup"
+
+
+def test_main_never_imports_or_calls_the_shadow_modules():
+    import re
+    text = (ROOT / "main.py").read_text()
+    assert not re.search(r"^\s*(import|from)\s+shadow_", text, re.M)
+    assert "shadow_ledger" not in text and "shadow_report" not in text
 
 
 def test_shadow_rows_are_not_in_public_performance(tmp_db, monkeypatch):

@@ -102,3 +102,33 @@ def test_startup_commands_and_jobs_are_unchanged(bot):
         "performance", "users", "export"}
     assert {j["name"] for j in app.job_queue.jobs} == {
         "crypto_scan", "forex_scan", "crypto_monitor", "forex_monitor"}
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_startup_logs_whether_the_shadow_ledger_is_enabled(
+        bot, monkeypatch, capsys, enabled):
+    import config
+    monkeypatch.setattr(config, "SHADOW_ENABLED", enabled)
+    bot.main()
+    line = [l for l in capsys.readouterr().err.splitlines()
+            if "Startup diagnostics" in l]
+    assert len(line) == 1
+    assert f"shadow_enabled={enabled}" in line[0]
+
+
+def test_shadow_flag_in_the_log_follows_the_environment_default(
+        bot, monkeypatch, capsys):
+    """Missing variable -> the real default (off) is what gets logged."""
+    import importlib.util
+    from pathlib import Path
+    import config
+
+    monkeypatch.delenv("SHADOW_ENABLED", raising=False)
+    spec = importlib.util.spec_from_file_location(
+        "config_fresh_for_log",
+        Path(config.__file__))
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    monkeypatch.setattr(config, "SHADOW_ENABLED", fresh.SHADOW_ENABLED)
+    bot.main()
+    assert "shadow_enabled=False" in capsys.readouterr().err

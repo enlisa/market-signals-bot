@@ -1737,13 +1737,14 @@ def main():
     logger.info(
         "Startup diagnostics: telegram_bot_id=%s database_path=%s "
         "database_path_absolute=%s forex_api_key_configured=%s "
-        "admin_ids_configured=%s (public bot id only; no token or key "
-        "is ever logged)",
+        "admin_ids_configured=%s shadow_enabled=%s (public bot id only; "
+        "no token or key is ever logged)",
         public_bot_id(TELEGRAM_TOKEN) or "unavailable",
         db.get_db_path(),
         db.get_db_path().is_absolute(),
         bool(TWELVE_DATA_API_KEY),
         bool(admin_ids()),
+        bool(config.SHADOW_ENABLED),
     )
     logger.info(
         "Forex monitor interval: %s seconds",
