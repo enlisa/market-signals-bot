@@ -127,7 +127,13 @@ def test_sigterm_mid_run_leaves_RUNNING_and_no_report(world):
     run = world.work / "r1"
     assert process.returncode == -signal.SIGTERM
     assert status(world)["status"] == "RUNNING"      # never COMPLETE
-    assert not (run / vj.REPORT_DIR).exists()
+    assert not (run / vj.REPORT_DIR).exists()        # no valid report
+    assert not (run / vj.REPORT_TMP).exists()
+    assert (run / "tmp").exists()                    # documented leftover
+    assert (run / "empty.db").exists()
+    assert "tmp/ folder" in (ROOT / "docs" / "COLLECTOR_SERVICE.md"
+                             ).read_text().replace("`", "")
+    assert "MAY REMAIN" in vj.__doc__
 
 
 # ----------------------------------------- in-process failure semantics

@@ -28,6 +28,20 @@ Guarantees, each covered by tests/test_validation_job.py:
 * No strategy parameter is read from anywhere but the unchanged code; the
   engines are replayed exactly as they are.
 
+Interruption (SIGTERM from a redeploy or restart, or SIGKILL):
+
+* STATUS.json stays RUNNING. It is only ever COMPLETE after the report is in
+  its final place, so RUNNING with no live process means "interrupted".
+* No valid report/ folder exists: the report is built in report_tmp and
+  renamed to report only for a COMPLETE run.
+* The run's tmp/ folder (scratch files of the replay) MAY REMAIN and is NOT
+  deleted automatically. Before deleting it, check that no process of this
+  service is still running; removing files under a live run would corrupt
+  it. empty.db and STATUS.json also remain. A run folder is never reused:
+  start a new run with another --run-name.
+* The job installs no signal handler on purpose: a handler could not make a
+  killed run safer, and it must never write COMPLETE.
+
 Exit codes: 0 done, 2 refused, 3 candle files changed, 4 failed.
 The report states that results come from candles in the volume, and every
 figure is DESCRIPTIVE ONLY: not evidence of an edge, not a promise of profit.

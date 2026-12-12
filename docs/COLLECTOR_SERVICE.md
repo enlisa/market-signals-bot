@@ -46,3 +46,20 @@ need the Hobby plan.
 * One run of a few minutes at under 0.5 GB RAM: well under $0.01.
 * Current workspace usage this period: $0.28 against $5.00 trial credit.
 These are estimates from published prices, not measured on this service.
+
+## validation_job: states, interruption and leftovers
+
+Each run writes `/data/validation/<run>/STATUS.json`:
+
+| status | meaning | `report/` |
+|---|---|---|
+| `RUNNING` | started; if no process is alive it was interrupted | never |
+| `COMPLETE` | finished, candles verified unchanged (SHA-256 before and after) | yes |
+| `FAILED` | the engine failed; candles verified unchanged | never (partial one renamed `report_INCOMPLETE`) |
+| `CANDLES_CHANGED` | a candle file changed; the job stopped (exit 3) | never |
+
+SIGTERM (for example a redeploy during a run) leaves `STATUS.json` at
+`RUNNING` and creates no valid `report/`. The run's `tmp/` folder may remain
+and must not be deleted without first checking that no process is still
+running. A run folder is never reused; use a new `--run-name`.
+
