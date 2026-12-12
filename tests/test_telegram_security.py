@@ -466,7 +466,7 @@ def test_startup_command_python_main_py(tmp_path):
 
     assert r.returncode == 0, out
     assert "STUB run_polling called" in out
-    assert "Database migrated to v5" in out
+    assert "Database migrated to v6" in out
     assert "Backup verified" in out
     assert "Administrator commands restricted to 1 id(s)" in out
     assert TOKEN not in out and "td-key-123456" not in out
@@ -643,6 +643,9 @@ def test_environment_variable_names_are_backward_compatible():
         "ENTRY_MODEL", "ENTRY_VALIDITY_MINUTES_CRYPTO",
         "ENTRY_VALIDITY_MINUTES_FOREX",
         "SHADOW_ENABLED", "CORRELATION_THRESHOLD",
+        # Experimental 15M-only strategy (all optional, LEGACY default).
+        "STRATEGY_MODE", "M15_MIN_CANDLES", "M15_MIN_SCORE",
+        "M15_ENTRY_VALIDITY_MINUTES", "M15_MIN_REACTION_MINUTES",
     }
 
     assert existing <= names

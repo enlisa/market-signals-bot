@@ -622,6 +622,35 @@ def _m5_backfill_event_price(conn):
     )
 
 
+def _m6_m15_decisions(conn):
+    """
+    One row per (strategy, market, symbol, 15m candle) decision of the
+    M15_ONLY strategy. Additive: a new table, nothing existing is read,
+    changed or copied. UNIQUE makes the decision atomic across processes.
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS m15_decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            strategy TEXT NOT NULL,
+            market TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            candle_open TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            detail TEXT,
+            signal_id INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            decided_at TEXT NOT NULL,
+            updated_at TEXT,
+            UNIQUE (strategy, market, symbol, candle_open)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_m15_decisions_time "
+        "ON m15_decisions(decided_at)"
+    )
+
+
 MIGRATIONS = [
     (1, "baseline tables (create if not exists)", _m1_baseline),
     (2, "additive columns incl. signal_events.price/details",
@@ -631,6 +660,8 @@ MIGRATIONS = [
      _m4_open_signal_guard),
     (5, "copy legacy signal_events.event_price into price (additive)",
      _m5_backfill_event_price),
+    (6, "m15_decisions table (M15_ONLY decisions, additive)",
+     _m6_m15_decisions),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

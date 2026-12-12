@@ -78,7 +78,7 @@ def test_migration_no_longer_raises_the_railway_error(prod_like_db):
     except db.SchemaMismatchError as exc:  # pragma: no cover
         pytest.fail(f"Railway error is back: {exc}")
 
-    assert report["applied"] == [1, 2, 3, 4, 5]
+    assert report["applied"] == [1, 2, 3, 4, 5, 6]
     assert RAILWAY_ERROR not in str(report)
 
 
@@ -297,6 +297,6 @@ def test_python_main_py_starts_on_event_price_database(tmp_path):
     assert "DATABASE MIGRATION STOPPED" not in out
     assert RAILWAY_ERROR not in out
     assert "STUB run_polling called" in out
-    assert "Database migrated to v5" in out
+    assert "Database migrated to v6" in out
     assert "event_price" in cols(db_path)
     assert [r["event_price"] for r in events(db_path)] == EVENT_PRICES

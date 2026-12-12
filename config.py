@@ -271,3 +271,69 @@ SHADOW_CRYPTO_SLIPPAGE_RATE = 0.0005
 SHADOW_FOREX_SPREAD_PIPS = 1.0
 SHADOW_FOREX_SLIPPAGE_PIPS = 0.2
 SHADOW_FOREX_COMMISSION_PIPS = 0.0
+
+# ---------------------------------------------------------
+# EXPERIMENTAL 15M-ONLY STRATEGY (additive; LEGACY is unchanged)
+# ---------------------------------------------------------
+#
+# STRATEGY_MODE=LEGACY (default) keeps the audited strategy exactly as it
+# was. M15_ONLY switches the scanners to the experimental 15m-only
+# strategy. All figures below are INITIAL EXPERIMENTAL parameters, not
+# optimised and not validated.
+
+STRATEGY_MODE = _env_str("STRATEGY_MODE", "LEGACY").upper()
+
+if STRATEGY_MODE not in ("LEGACY", "M15_ONLY"):
+    STRATEGY_MODE = "LEGACY"
+
+M15_STRATEGY_ID = "M15_ONLY_V1"
+M15_TIMEFRAME_MINUTES = 15
+
+# EMA200 needs history to settle; fewer closed 15m candles than this is
+# INSUFFICIENT_DATA and never produces a signal.
+M15_MIN_CANDLES = _env_int("M15_MIN_CANDLES", 250)
+
+# Quality score threshold for the 15m-only score (0-100). NOT copied from
+# the LEGACY threshold (MIN_SCORE) and not calibrated.
+# NOTE (documented property, formula and gate unchanged): the direction
+# gate already guarantees trend (25) and ema_position (10) = 35 points to
+# EVERY candidate. A threshold of 70 therefore asks for 35 of the other 65
+# points (Crypto), or 28 of the other 55 (Forex, 63 of 90 rescaled), i.e.
+# it is less strict than the number suggests. Not calibrated.
+M15_MIN_SCORE = _env_float("M15_MIN_SCORE", 70.0)
+
+# Entry window. Parameters, not optimised.
+M15_ENTRY_VALIDITY_MINUTES = _env_int("M15_ENTRY_VALIDITY_MINUTES", 15)
+M15_MIN_REACTION_MINUTES = _env_int("M15_MIN_REACTION_MINUTES", 2)
+
+# Hard direction gate (15m only).
+M15_RSI_LONG = (50.0, 70.0)
+M15_RSI_SHORT = (30.0, 50.0)
+
+# Score components; the weights of the enabled components sum to 100.
+M15_SCORE_WEIGHTS = {
+    "trend": 25,            # 15m EMA20/50/200 alignment
+    "ema_position": 10,     # close on the trade side of the 15m EMA20
+    "ema_slope": 10,        # 15m EMA20 slope in the trade direction
+    "rsi": 8,               # 15m RSI inside the healthy band
+    "rsi_momentum": 7,      # 15m RSI change in the trade direction
+    "volume": 10,           # 15m volume / SMA20 (Crypto only)
+    "atr_quality": 15,      # 15m ATR as % of price
+    "candle": 5,            # signal candle closed in the trade direction
+    "extension": 10,        # distance from the 15m EMA20 in 15m ATR
+}
+M15_EMA_SLOPE_LOOKBACK = 3
+
+# ATR% bands for the 15m ATR: (low, high) -> share of the weight.
+M15_ATR_FULL = (0.15, 3.0)
+M15_ATR_PARTIAL = ((0.08, 0.15), (3.0, 4.5))        # 2/3 of the weight
+M15_ATR_MINIMAL = ((0.04, 0.08), (4.5, 6.0))        # 1/3 of the weight
+
+# Extension from the EMA20 in ATR units.
+M15_EXTENSION_FULL = 1.0
+M15_EXTENSION_PARTIAL = 1.5
+
+# Retries for the SAME closed 15m candle when the newest candle is not
+# published yet or a request fails (1 attempt + this many retries, then the
+# candle is closed as DATA_UNAVAILABLE and no more requests are made).
+M15_DATA_RETRIES = 3

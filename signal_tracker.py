@@ -453,6 +453,8 @@ def register_signal_ex(
     entry_time=None,
     entry_mode=None,
     enforce_rules=True,
+    entry_deadline=None,
+    activation_not_before=None,
 ):
     """
     Register a paper signal atomically. Returns (signal_id, created).
@@ -489,7 +491,13 @@ def register_signal_ex(
 
     if pending_mode:
         published_at = utc_now()
-        expires_at = published_at + timedelta(minutes=validity)
+
+        # Optional (15M-only strategy): an absolute deadline that publication
+        # delay cannot extend. Omitted by every LEGACY caller.
+        if entry_deadline is not None:
+            expires_at = parse_time(entry_deadline)
+        else:
+            expires_at = published_at + timedelta(minutes=validity)
 
     reference_entry = values["entry"]
     risk_distance = abs(reference_entry - values["stop_loss"])
@@ -560,6 +568,13 @@ def register_signal_ex(
             status = "PENDING_ENTRY"
             actual_entry_time = None
             cutoff = published_at.replace(second=0, microsecond=0)
+
+            # Optional (15M-only strategy): no candle may fill the entry
+            # before this time (minimum reaction time). LEGACY: unchanged.
+            if activation_not_before is not None:
+                cutoff = parse_time(
+                    activation_not_before
+                ).replace(second=0, microsecond=0)
 
             last_candle_time = time_string(cutoff)
 

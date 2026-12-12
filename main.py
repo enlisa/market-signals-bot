@@ -36,6 +36,9 @@ from logging_utils import configure_logging
 
 from signal_engine import scan_market
 from forex_signal_engine import scan_forex_market
+from signal_engine_15m import scan_market_15m, scan_forex_market_15m
+from publish_15m import register_m15_signal
+from notifications_15m import format_m15_signal
 
 from market_data import get_market_data, get_book_ticker
 from forex_data import get_forex_data
@@ -64,6 +67,14 @@ TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 
 CRYPTO_SCAN_INTERVAL = 300
 FOREX_SCAN_INTERVAL = 900
+
+# 15M-only strategy: checked every minute, but a symbol is analysed once
+# per closed 15m candle (see signal_engine_15m).
+M15_SCAN_INTERVAL = 60
+# In M15_ONLY mode Forex entries expire 15 minutes after the candle close,
+# so Forex positions are monitored as often as Crypto ones. LEGACY keeps
+# FOREX_MONITOR_INTERVAL unchanged.
+M15_FOREX_MONITOR_INTERVAL = 60
 
 CRYPTO_MONITOR_INTERVAL = 60
 FOREX_MONITOR_INTERVAL = 900
@@ -389,7 +400,25 @@ NOTIFICATION_GUARD = NotificationGuard()
 
 
 def format_signal(signal, market):
+    if signal.get("strategy") == config.M15_STRATEGY_ID:
+        return format_m15_signal(signal, market)
+
     return format_signal_message(signal, market)
+
+
+def crypto_scanner():
+    """LEGACY scanner unless STRATEGY_MODE=M15_ONLY."""
+    if config.STRATEGY_MODE == "M15_ONLY":
+        return scan_market_15m
+
+    return scan_market
+
+
+def forex_scanner():
+    if config.STRATEGY_MODE == "M15_ONLY":
+        return scan_forex_market_15m
+
+    return scan_forex_market
 
 
 def format_event(event, now=None):
@@ -479,6 +508,9 @@ def register_new_signal_sync(signal, market):
     Blocking work (quote request + database transaction) for ONE signal.
     Runs in a worker thread so the Telegram event loop is never blocked.
     """
+    if signal.get("strategy") == config.M15_STRATEGY_ID:
+        return register_m15_signal(signal, market)
+
     ok, reason = can_register(signal, market)
 
     if not ok:
@@ -738,12 +770,20 @@ def stamp_event_time(event):
         event["late"] = True
 
 
-def monitor_signals_sync(market, fetch):
+def monitor_signals_sync(market, fetch, is_due=None):
     """
     Shared monitor: fetch candles once per symbol, apply them to each
     open signal, then close any signal past its maximum holding time.
+
+    `is_due` (optional) lets a caller skip signals that do not need a check
+    on this tick (used only by the M15_ONLY Forex monitor to save requests;
+    candles are always replayed from the stored last_candle_time, so a
+    skipped tick loses no price data).
     """
     signals = get_open_signals(market)
+
+    if is_due is not None:
+        signals = [signal for signal in signals if is_due(signal)]
 
     if not signals:
         return []
@@ -809,6 +849,48 @@ def monitor_signals_sync(market, fetch):
 TERMINAL_TYPES = ("STOP_LOSS", "TP3", "EXPIRED", "TIMEOUT", "AMBIGUOUS")
 
 
+# M15_ONLY Forex: the monitor job ticks every 60 s, but only PENDING_ENTRY
+# signals are checked on every tick. ACTIVE positions are checked every
+# 300 s to save Twelve Data requests (1m candles are replayed from the
+# stored last_candle_time, so no price is lost; only the SL/TP notification
+# can be up to ~5 minutes later).
+M15_FOREX_ACTIVE_CHECK_SECONDS = 300
+M15_FOREX_TICK_TOLERANCE_SECONDS = 5
+_forex_last_check = {}
+
+
+def _monotonic():
+    return time.monotonic()
+
+
+def forex_signal_due(signal):
+    if signal.get("status") != "ACTIVE":
+        return True
+
+    now = _monotonic()
+    last = _forex_last_check.get(signal["id"])
+
+    if last is not None and now - last < (
+        M15_FOREX_ACTIVE_CHECK_SECONDS - M15_FOREX_TICK_TOLERANCE_SECONDS
+    ):
+        return False
+
+    _forex_last_check[signal["id"]] = now
+
+    return True
+
+
+def forex_monitor_interval():
+    if config.STRATEGY_MODE == "M15_ONLY":
+        return M15_FOREX_MONITOR_INTERVAL
+
+    return FOREX_MONITOR_INTERVAL
+
+
+def forex_monitor_first():
+    return 45 if config.STRATEGY_MODE == "M15_ONLY" else 450
+
+
 def monitor_crypto_sync():
     return monitor_signals_sync(
         "CRYPTO",
@@ -821,14 +903,17 @@ def monitor_crypto_sync():
 
 
 def monitor_forex_sync():
-    return monitor_signals_sync(
-        "FOREX",
-        lambda symbol: get_forex_data(
+    def fetch(symbol):
+        return get_forex_data(
             symbol=symbol,
             interval="1min",
             outputsize=5000,
-        ),
-    )
+        )
+
+    if config.STRATEGY_MODE == "M15_ONLY":
+        return monitor_signals_sync("FOREX", fetch, is_due=forex_signal_due)
+
+    return monitor_signals_sync("FOREX", fetch)
 
 
 async def crypto_monitor_job(context):
@@ -871,7 +956,7 @@ async def forex_monitor_job(context):
 async def crypto_scan_job(context):
 
     try:
-        signals = await asyncio.to_thread(scan_market)
+        signals = await asyncio.to_thread(crypto_scanner())
 
         await publish_new_signals(
             context.application,
@@ -899,7 +984,7 @@ async def forex_scan_job(context):
         return
 
     try:
-        signals = await asyncio.to_thread(scan_forex_market)
+        signals = await asyncio.to_thread(forex_scanner())
 
         await publish_new_signals(
             context.application,
@@ -1386,7 +1471,7 @@ async def scan_command(
     )
 
     try:
-        signals = await asyncio.to_thread(scan_market)
+        signals = await asyncio.to_thread(crypto_scanner())
 
         if not signals:
             await update.message.reply_text(
@@ -1443,7 +1528,7 @@ async def scan_forex_command(
     )
 
     try:
-        signals = await asyncio.to_thread(scan_forex_market)
+        signals = await asyncio.to_thread(forex_scanner())
 
         if not signals:
             await update.message.reply_text(
@@ -1700,9 +1785,11 @@ def main():
 
     job_kwargs = {"max_instances": 1, "coalesce": True}
 
+    m15 = config.STRATEGY_MODE == "M15_ONLY"
+
     application.job_queue.run_repeating(
         crypto_scan_job,
-        interval=CRYPTO_SCAN_INTERVAL,
+        interval=M15_SCAN_INTERVAL if m15 else CRYPTO_SCAN_INTERVAL,
         first=10,
         name="crypto_scan",
         job_kwargs=dict(job_kwargs),
@@ -1710,7 +1797,7 @@ def main():
 
     application.job_queue.run_repeating(
         forex_scan_job,
-        interval=FOREX_SCAN_INTERVAL,
+        interval=M15_SCAN_INTERVAL if m15 else FOREX_SCAN_INTERVAL,
         first=20,
         name="forex_scan",
         job_kwargs=dict(job_kwargs),
@@ -1726,8 +1813,8 @@ def main():
 
     application.job_queue.run_repeating(
         forex_monitor_job,
-        interval=FOREX_MONITOR_INTERVAL,
-        first=450,
+        interval=forex_monitor_interval(),
+        first=forex_monitor_first(),
         name="forex_monitor",
         job_kwargs=dict(job_kwargs),
     )
@@ -1748,7 +1835,7 @@ def main():
     )
     logger.info(
         "Forex monitor interval: %s seconds",
-        FOREX_MONITOR_INTERVAL,
+        forex_monitor_interval(),
     )
 
     application.run_polling()
