@@ -71,3 +71,20 @@ def shadow_mode(request, monkeypatch):
 
     enabled = request.node.get_closest_marker("shadow") is not None
     monkeypatch.setattr(config, "SHADOW_ENABLED", enabled)
+
+
+@pytest.fixture(autouse=True)
+def pinned_candle_clock():
+    """
+    One fixed 'now' per test for synthetic candles (see helpers.make_1m).
+    Set directly on os.environ (not through monkeypatch) so a test that calls
+    monkeypatch.undo() mid-way keeps the same clock.
+    """
+    import pandas as pd
+    previous = os.environ.get("TEST_PINNED_NOW")
+    os.environ["TEST_PINNED_NOW"] = pd.Timestamp.now(tz="UTC").isoformat()
+    yield
+    if previous is None:
+        os.environ.pop("TEST_PINNED_NOW", None)
+    else:
+        os.environ["TEST_PINNED_NOW"] = previous
