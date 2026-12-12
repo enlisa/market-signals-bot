@@ -47,10 +47,13 @@ New, all optional (defaults in `config.py`):
 
 ## Start command
 
-`python main.py` (unchanged). The repository contains no Procfile, `railway.json`
-or Dockerfile, so the real Railway start command is not visible in the code. It
-has to be read from the Railway service settings. Nothing here changes the entry
-point.
+`python main.py` (unchanged). The repository now contains a `Procfile`
+(`worker: python main.py`), which Railway's builder (Railpack) uses only when no
+start command is set in the Railway service settings. A start command set in the
+service settings, or the `RAILPACK_START_CMD` variable, takes priority, so an
+existing service keeps behaving as configured. There is no `railway.json` and no
+Dockerfile. The bot is a long-running polling worker: it opens no port and needs
+no public domain.
 
 ## Layout
 

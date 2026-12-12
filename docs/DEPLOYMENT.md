@@ -25,8 +25,10 @@ Nothing is dropped, renamed, deleted or recreated.
    `/app/data/signals.db` and the volume is mounted at `/app/data`.
    `TELEGRAM_BOT_TOKEN` and `TWELVE_DATA_API_KEY` stay as they are.
 2. **Start command.** Read the current one in the service settings. The code's
-   entry point is unchanged (`python main.py`). The repository has no Procfile
-   or Railway config, so do not assume; compare with what Railway shows.
+   entry point is unchanged (`python main.py`). The repository has a
+   `Procfile` (`worker: python main.py`) that applies only when the service
+   settings define no start command; the settings take priority. There is no
+   `railway.json`. Compare with what Railway shows.
 3. **Schema report** from a Railway shell on the existing service (read-only):
 
    ```
