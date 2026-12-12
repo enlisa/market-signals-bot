@@ -8,9 +8,32 @@ import config
 from market_data import get_market_data
 from indicators import calculate_indicators
 import shadow_ledger
+import scan_diagnostics
 
 
 logger = logging.getLogger("MarketScope.Crypto")
+
+# Diagnostics only (see scan_diagnostics.py): records WHY a symbol did not
+# become a signal and logs one throttled summary line per scan. It never
+# influences a decision.
+_diag = scan_diagnostics.ScanDiagnostics()
+
+
+def _note(symbol, cause, detail=""):
+    try:
+        _diag.note(symbol, cause, detail)
+    except Exception:
+        pass            # diagnostics must never affect a scan
+
+
+def _note_direction_gate(symbol, direction_15m, direction_5m,
+                         price, ema20, rsi):
+    try:
+        _note(symbol, *scan_diagnostics.direction_gate_cause(
+            direction_15m, direction_5m, price, ema20, rsi))
+    except Exception:
+        pass
+
 
 SYMBOLS = list(config.CRYPTO_SYMBOLS)
 
@@ -430,6 +453,7 @@ def analyze_symbol(symbol):
                 latest_1m,
             ]
         ):
+            _note(symbol, "indicators_not_ready", "ema/rsi/atr/trend missing")
             return None
 
         direction_15m = latest_15m["trend"]
@@ -445,6 +469,8 @@ def analyze_symbol(symbol):
             or price <= 0
             or not 0 <= rsi <= 100
         ):
+            _note(symbol, "invalid_atr_price_or_rsi",
+                  f"atr={atr} price={price} rsi={rsi}")
             return None
 
         direction = None
@@ -468,6 +494,8 @@ def analyze_symbol(symbol):
             direction = "SHORT"
 
         if direction is None:
+            _note_direction_gate(
+                symbol, direction_15m, direction_5m, price, ema20, rsi)
             return None
 
         quality = calculate_signal_score(
@@ -507,7 +535,11 @@ def analyze_symbol(symbol):
                 symbol,
                 MIN_SCORE,
             )
+            _note(symbol, "score_below_threshold",
+                  f"{direction} {score}/100")
             return None
+
+        _note(symbol, "qualified", f"{direction} {score}/100")
 
         # -------------------------------------------------
         # STOP LOSS AND TAKE PROFIT
@@ -564,7 +596,8 @@ def analyze_symbol(symbol):
             "status": "PAPER_ONLY",
         }
 
-    except Exception:
+    except Exception as exc:
+        _note(symbol, "analysis_error", type(exc).__name__)
         logger.exception(
             "Analysis error for %s",
             symbol,
@@ -579,11 +612,22 @@ def analyze_symbol(symbol):
 def scan_market():
     signals = []
 
-    for symbol in SYMBOLS:
-        signal = analyze_symbol(symbol)
+    try:
+        _diag.start()
+    except Exception:
+        pass            # diagnostics must never affect a scan
 
-        if signal:
-            signals.append(signal)
+    try:
+        for symbol in SYMBOLS:
+            signal = analyze_symbol(symbol)
+
+            if signal:
+                signals.append(signal)
+    finally:
+        try:
+            _diag.finish(logger, "Crypto")
+        except Exception:
+            pass
 
     return signals
 
