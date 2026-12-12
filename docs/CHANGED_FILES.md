@@ -77,3 +77,8 @@ tests/test_notifications.py, tests/test_dashboard_and_audit.py,
 docs/ENTRY_EXPIRY.md, docs/HISTORICAL_AUDIT.md, docs/FOREX_INVESTIGATION.md.
 New optional env vars: ENTRY_MODEL, ENTRY_VALIDITY_MINUTES_CRYPTO/FOREX.
 No schema migration added; event_price preserved.
+
+## Signal limit (marketscope-signal-limit)
+New: signal_limits.py, tests/test_signal_limits.py, docs/SIGNAL_LIMITS.md.
+Modified: config.py, main.py (publish_new_signals, broadcast return value), tests/test_telegram_security.py (env allow-list).
+New env vars: MAX_SIGNALS_PER_HOUR, MIN_SIGNAL_QUALITY_SCORE, SIGNAL_RATE_WINDOW_MINUTES.

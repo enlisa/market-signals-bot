@@ -641,7 +641,8 @@ def test_environment_variable_names_are_backward_compatible():
         "MANUAL_SCAN_COOLDOWN_SECONDS", "BACKTEST_DAYS",
         "MANUAL_SCAN_COOLDOWN_SECONDS", "BACKTEST_DAYS",
         "ENTRY_MODEL", "ENTRY_VALIDITY_MINUTES_CRYPTO",
-        "ENTRY_VALIDITY_MINUTES_FOREX",
+        "ENTRY_VALIDITY_MINUTES_FOREX", "MAX_SIGNALS_PER_HOUR",
+        "MIN_SIGNAL_QUALITY_SCORE", "SIGNAL_RATE_WINDOW_MINUTES",
     }
 
     assert existing <= names

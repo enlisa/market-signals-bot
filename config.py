@@ -87,6 +87,22 @@ FOREX_SYMBOLS = [
 # ---------------------------------------------------------
 
 MIN_SCORE = 80
+
+
+def _env_int_range(name, default, low, high):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+    return value if low <= value <= high else default
+
+
+# Publication limits (frequency + minimum Quality Score). These do not
+# touch the strategy or the scoring formula.
+MAX_SIGNALS_PER_HOUR = _env_int_range("MAX_SIGNALS_PER_HOUR", 4, 1, 100)
+MIN_SIGNAL_QUALITY_SCORE = _env_int_range("MIN_SIGNAL_QUALITY_SCORE", 80, 0, 100)
+SIGNAL_RATE_WINDOW_MINUTES = _env_int_range("SIGNAL_RATE_WINDOW_MINUTES", 60, 1, 1440)
 ATR_MULTIPLIER = 1.5
 RSI_PERIOD = 14
 ATR_PERIOD = 14
