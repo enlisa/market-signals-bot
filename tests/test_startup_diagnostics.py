@@ -1,0 +1,104 @@
+"""Startup diagnostics: public bot id and database path, never secrets.
+
+SIMULATED test: the Telegram Application is the repository's stub (or the
+installed library with polling replaced). No Telegram or Railway connection
+is made.
+"""
+import logging
+
+import pytest
+
+SECRET_PART = "AAFakeSecretPartThatMustNeverBeLogged_0123456789"
+TOKEN = f"123456789:{SECRET_PART}"
+KEY = "twelve-data-key-that-must-never-appear-0123456789"
+
+
+@pytest.fixture
+def bot(monkeypatch, tmp_db):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    import main
+    monkeypatch.setattr(main, "TELEGRAM_TOKEN", TOKEN)
+    monkeypatch.setattr(main, "TWELVE_DATA_API_KEY", KEY)
+    monkeypatch.setattr(main, "prepare_database", lambda: None)
+    return main
+
+
+@pytest.fixture(autouse=True)
+def restore_logging():
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    for h in handlers:
+        root.addHandler(h)
+    root.setLevel(level)
+
+
+@pytest.mark.parametrize("token,expected", [
+    ("123456789:AAsecret", "123456789"),
+    ("  987654321:xyz ", "987654321"),
+    ("12345:abc", "12345"),
+    ("", None), (None, None), ("no-colon-at-all", None),
+    ("abc:def", None), ("1234:short", None),
+    ("1234567890123456:too-long-id", None),
+])
+def test_public_bot_id_only_returns_the_numeric_part(bot, token, expected):
+    assert bot.public_bot_id(token) == expected
+
+
+def test_public_bot_id_never_returns_any_secret_part(bot):
+    value = bot.public_bot_id(TOKEN)
+    assert value == "123456789"
+    assert SECRET_PART not in str(value) and ":" not in str(value)
+
+
+def test_startup_logs_bot_id_and_database_path(bot, tmp_db, capsys):
+    bot.main()
+    err = capsys.readouterr().err
+    line = [l for l in err.splitlines() if "Startup diagnostics" in l]
+    assert len(line) == 1
+    assert "telegram_bot_id=123456789" in line[0]
+    assert f"database_path={tmp_db}" in line[0]
+    assert "database_path_absolute=True" in line[0]
+    assert "forex_api_key_configured=True" in line[0]
+
+
+def test_startup_never_logs_the_token_or_any_key(bot, capsys):
+    bot.main()
+    out = capsys.readouterr()
+    text = out.err + out.out
+    assert SECRET_PART not in text
+    assert TOKEN not in text
+    assert KEY not in text
+    assert "AAFakeSecret" not in text
+
+
+def test_a_malformed_token_logs_unavailable_not_the_token(
+        bot, monkeypatch, capsys):
+    monkeypatch.setattr(bot, "TELEGRAM_TOKEN", "x-not-a-real-token-value")
+    bot.main()
+    err = capsys.readouterr().err
+    assert "telegram_bot_id=unavailable" in err
+    assert "x-not-a-real-token-value" not in err
+
+
+def test_different_tokens_give_different_ids_so_deployments_can_be_told_apart(
+        bot, monkeypatch, capsys):
+    monkeypatch.setattr(bot, "TELEGRAM_TOKEN", "555555555:OtherSecret_zzzzzzzzzz")
+    bot.main()
+    err = capsys.readouterr().err
+    assert "telegram_bot_id=555555555" in err
+    assert "OtherSecret" not in err
+    assert "telegram_bot_id=123456789" not in err
+
+
+def test_startup_commands_and_jobs_are_unchanged(bot):
+    from telegram.ext import Application
+    bot.main()
+    app = Application.last
+    assert {h.command for h in app.handlers} == {
+        "start", "status", "scan", "scanforex", "testforex",
+        "performance", "users", "export"}
+    assert {j["name"] for j in app.job_queue.jobs} == {
+        "crypto_scan", "forex_scan", "crypto_monitor", "forex_monitor"}

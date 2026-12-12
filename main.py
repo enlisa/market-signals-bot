@@ -1529,6 +1529,22 @@ def prepare_database():
         )
 
 
+def public_bot_id(token):
+    """
+    The numeric part of a Telegram bot token (the text before the colon).
+    It is the bot's PUBLIC id (the same value Telegram's getMe returns), so
+    it is safe to log and lets two deployments be told apart. The secret
+    part after the colon is never read, kept or returned. Returns None when
+    the token does not have the expected shape.
+    """
+    head = str(token or "").split(":", 1)[0].strip()
+
+    if head.isdigit() and 5 <= len(head) <= 15:
+        return head
+
+    return None
+
+
 def main():
 
     configure_logging(logging.INFO)
@@ -1643,6 +1659,17 @@ def main():
 
     logger.info("MarketScope starting (PAPER TRADING ONLY)...")
     logger.info("Database path: %s", DB_PATH)
+    logger.info(
+        "Startup diagnostics: telegram_bot_id=%s database_path=%s "
+        "database_path_absolute=%s forex_api_key_configured=%s "
+        "admin_ids_configured=%s (public bot id only; no token or key "
+        "is ever logged)",
+        public_bot_id(TELEGRAM_TOKEN) or "unavailable",
+        db.get_db_path(),
+        db.get_db_path().is_absolute(),
+        bool(TWELVE_DATA_API_KEY),
+        bool(admin_ids()),
+    )
     logger.info(
         "Forex monitor interval: %s seconds",
         FOREX_MONITOR_INTERVAL,
