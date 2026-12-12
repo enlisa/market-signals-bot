@@ -18,6 +18,9 @@ engines (ATR_MULTIPLIER, TP1_R..TP3_R). The score is the live legacy score.
 
 import json
 import logging
+import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import config
@@ -27,6 +30,7 @@ import entry_quality
 import exposure_filter
 import market_regime
 import market_structure
+import sqlite_readonly
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +283,97 @@ def observe_candidate(
     except Exception:
         logger.exception("Shadow ledger failed (ignored)")
         return False
+
+
+# ---------------------------------------------------------------------
+# Read-only verification: how many rows does the ledger hold?
+# ---------------------------------------------------------------------
+
+REPORT_INTERVAL_SECONDS = 3600
+_report_lock = threading.Lock()
+_report_state = {"count": None, "logged_at": None, "seen": False}
+
+
+def count_rows(path=None):
+    """
+    Number of rows in shadow_candidates, or None when the database cannot be
+    read. STRICTLY READ-ONLY: SQLite URI mode=ro (percent-encoded path, the
+    opened file verified) plus query_only. It never creates the table, never
+    migrates and never touches a row; the database file stays byte-identical.
+    As with any SQLite connection to a WAL database, SQLite may create its own
+    empty -wal/-shm sidecar files while it is open. A missing table counts
+    as 0.
+    """
+    try:
+        target = Path(path) if path else db.get_db_path()
+
+        if not target.exists():
+            return None
+
+        conn = sqlite3.connect(
+            sqlite_readonly.readonly_uri(target), uri=True, timeout=5)
+
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            sqlite_readonly.verify_opened(conn, target)
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (TABLE,),
+            ).fetchone()
+
+            if not exists:
+                return 0
+
+            return int(conn.execute(
+                f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def report_row_count(log=None, clock=time.monotonic,
+                     interval=REPORT_INTERVAL_SECONDS):
+    """
+    Log ONE line with the ledger row count: only a number, never any
+    candidate data. Written when the count changes and at least once per
+    interval. Does nothing (and reads nothing) when the ledger is disabled.
+    Never raises. Returns True when a line was logged.
+    """
+    if not config.SHADOW_ENABLED:
+        return False
+
+    try:
+        log = log or logger
+        count = count_rows()
+        now = clock()
+
+        with _report_lock:
+            state = _report_state
+            changed = (not state["seen"]) or count != state["count"]
+            due = (
+                state["logged_at"] is None
+                or now - state["logged_at"] >= interval
+            )
+
+            if not (changed or due):
+                return False
+
+            state.update(count=count, logged_at=now, seen=True)
+
+        log.info(
+            "Shadow ledger rows: %s (read-only count of shadow_candidates; "
+            "logged when it changes, at least hourly)",
+            "unavailable" if count is None else count,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def reset_report_state():
+    with _report_lock:
+        _report_state.update(count=None, logged_at=None, seen=False)
 
 
 # ---------------------------------------------------------------------

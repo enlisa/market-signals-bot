@@ -629,6 +629,13 @@ def scan_market():
         except Exception:
             pass
 
+        # Read-only count of the shadow ledger (a number only). Does nothing
+        # when the ledger is disabled; never affects the scan.
+        try:
+            shadow_ledger.report_row_count(logger)
+        except Exception:
+            pass
+
     return signals
 
 
