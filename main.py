@@ -38,6 +38,7 @@ from signal_engine import scan_market
 from forex_signal_engine import scan_forex_market
 from signal_engine_15m import scan_market_15m, scan_forex_market_15m
 from publish_15m import register_m15_signal
+import outbox_15m
 from notifications_15m import format_m15_signal
 
 from market_data import get_market_data, get_book_ticker
@@ -75,6 +76,9 @@ M15_SCAN_INTERVAL = 60
 # so Forex positions are monitored as often as Crypto ones. LEGACY keeps
 # FOREX_MONITOR_INTERVAL unchanged.
 M15_FOREX_MONITOR_INTERVAL = 60
+
+# M15_ONLY: how often unfinished Telegram outbox rows are looked at.
+M15_OUTBOX_INTERVAL = 30
 
 CRYPTO_MONITOR_INTERVAL = 60
 FOREX_MONITOR_INTERVAL = 900
@@ -494,6 +498,100 @@ async def broadcast(application, message):
 
 
 # =========================================================
+# M15_ONLY: DURABLE OUTBOX DELIVERY
+# =========================================================
+
+async def send_m15_message(application, chat_id, message, still_timely):
+    """
+    One recipient, with the outcome classified for the outbox:
+
+      SENT     Telegram accepted it.
+      BLOCKED  the user blocked the bot (stored, never retried).
+      FAILED   Telegram definitely rejected it (nothing was delivered).
+      LATE     the time rules no longer allowed a (re)try.
+      UNKNOWN  timeout / network error: it may or may not have arrived.
+               It is NOT retried, so no duplicate can result.
+    """
+    plain = False
+
+    for _ in range(3):
+        if not still_timely():
+            return outbox_15m.D_LATE
+
+        try:
+            if plain:
+                await application.bot.send_message(
+                    chat_id=chat_id, text=strip_tags(message))
+            else:
+                await application.bot.send_message(
+                    chat_id=chat_id, text=message, parse_mode="HTML")
+
+            return outbox_15m.D_SENT
+
+        except RetryAfter as exc:
+            # Flood control: Telegram did not send it. Safe to retry.
+            delay = getattr(exc, "retry_after", 1)
+
+            if isinstance(delay, timedelta):
+                delay = delay.total_seconds()
+
+            await asyncio.sleep(min(float(delay) + 1, 30))
+
+        except Forbidden:
+            await asyncio.to_thread(db.mark_subscriber_blocked, chat_id)
+
+            return outbox_15m.D_BLOCKED
+
+        except Exception as exc:
+            name = type(exc).__name__
+
+            if name == "BadRequest":
+                if not plain and "parse" in str(exc).lower():
+                    plain = True        # markup rejected: not sent
+                    continue
+
+                return outbox_15m.D_FAILED
+
+            logger.warning("M15 Telegram send outcome unknown: %s", name)
+
+            return outbox_15m.D_UNKNOWN
+
+    return outbox_15m.D_FAILED
+
+
+async def deliver_m15_signal(application, signal_id, market):
+    async def send_one(chat_id, message, still_timely):
+        return await send_m15_message(application, chat_id, message,
+                                      still_timely)
+
+    subscribers = await asyncio.to_thread(get_subscribers)
+
+    return await outbox_15m.deliver(
+        signal_id,
+        send_one,
+        subscribers,
+        lambda payload: format_m15_signal(payload, market),
+        pause=BROADCAST_DELAY_SECONDS,
+    )
+
+
+async def m15_outbox_job(context):
+    """Finish what an interrupted process left in the outbox."""
+    try:
+        ids = await asyncio.to_thread(outbox_15m.recover)
+
+        for signal_id in ids:
+            row = await asyncio.to_thread(outbox_15m.get, signal_id)
+            result = await deliver_m15_signal(
+                context.application, signal_id, row["market"])
+            logger.info("M15 outbox %s recovered: %s", signal_id,
+                        result.get("state"))
+
+    except Exception:
+        logger.exception("M15 outbox job failed")
+
+
+# =========================================================
 # DUPLICATE PROTECTION AND REGISTRATION
 # =========================================================
 
@@ -606,6 +704,18 @@ async def publish_new_signals(application, signals, market):
             logger.info(
                 "%s %s signal skipped: %s",
                 market, symbol, result["reason"],
+            )
+            continue
+
+        if signal.get("strategy") == config.M15_STRATEGY_ID:
+            # The signal and its outbox row are already stored. Delivery
+            # re-checks the time at send time and may cancel the signal.
+            delivery = await deliver_m15_signal(
+                application, result["signal_id"], market)
+            logger.info(
+                "M15 %s %s signal %s notification: %s %s",
+                market, symbol, result["signal_id"],
+                delivery.get("state"), delivery.get("reason") or "",
             )
             continue
 
@@ -1819,7 +1929,24 @@ def main():
         job_kwargs=dict(job_kwargs),
     )
 
+    if m15:
+        application.job_queue.run_repeating(
+            m15_outbox_job,
+            interval=M15_OUTBOX_INTERVAL,
+            first=5,
+            name="m15_outbox",
+            job_kwargs=dict(job_kwargs),
+        )
+
     logger.info("MarketScope starting (PAPER TRADING ONLY)...")
+    logger.info("Strategy mode: %s", config.STRATEGY_MODE)
+
+    if m15 and config.MAX_COST_TO_RISK is not None:
+        logger.warning(
+            "MAX_COST_TO_RISK is set but is NOT applied to M15_ONLY "
+            "signals (see docs/M15_DELIVERY_AND_BUDGET.md)."
+        )
+
     logger.info("Database path: %s", DB_PATH)
     logger.info(
         "Startup diagnostics: telegram_bot_id=%s database_path=%s "

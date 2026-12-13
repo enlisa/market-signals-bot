@@ -455,6 +455,7 @@ def register_signal_ex(
     enforce_rules=True,
     entry_deadline=None,
     activation_not_before=None,
+    on_created=None,
 ):
     """
     Register a paper signal atomically. Returns (signal_id, created).
@@ -688,6 +689,12 @@ def register_signal_ex(
             ))
 
             signal_id = cursor.lastrowid
+
+            # Optional (15M-only strategy): extra rows written in the SAME
+            # transaction (outbox, decision). If it raises, the signal is
+            # not registered either. Omitted by every LEGACY caller.
+            if on_created is not None:
+                on_created(conn, signal_id)
 
             # A pending signal has NO entry yet: the ENTRY event is
             # written only when the entry level is actually reached.

@@ -651,6 +651,53 @@ def _m6_m15_decisions(conn):
     )
 
 
+def _m7_m15_outbox(conn):
+    """
+    Durable Telegram outbox of the M15_ONLY strategy. Additive: two new
+    tables, nothing existing is read, changed or copied.
+
+    m15_outbox         one row per registered signal (signal_id UNIQUE): the
+                       state of its NOTIFICATION, separate from the signal's
+                       own state in tracked_signals.
+    m15_outbox_deliveries  one row per (signal, chat): what happened to each
+                       recipient, so a restart never sends to a chat twice.
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS m15_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signal_id INTEGER NOT NULL UNIQUE,
+            market TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            state TEXT NOT NULL,
+            reason TEXT,
+            payload TEXT NOT NULL,
+            deadline TEXT NOT NULL,
+            not_after TEXT NOT NULL,
+            min_reaction_seconds INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            queued_at TEXT NOT NULL,
+            updated_at TEXT,
+            sent_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS m15_outbox_deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signal_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            detail TEXT,
+            updated_at TEXT,
+            UNIQUE (signal_id, chat_id)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_m15_outbox_state "
+        "ON m15_outbox(state)"
+    )
+
+
 MIGRATIONS = [
     (1, "baseline tables (create if not exists)", _m1_baseline),
     (2, "additive columns incl. signal_events.price/details",
@@ -662,6 +709,8 @@ MIGRATIONS = [
      _m5_backfill_event_price),
     (6, "m15_decisions table (M15_ONLY decisions, additive)",
      _m6_m15_decisions),
+    (7, "m15_outbox + m15_outbox_deliveries (M15_ONLY Telegram outbox, "
+        "additive)", _m7_m15_outbox),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

@@ -25,6 +25,7 @@ import pandas as pd
 import config
 import entry_rules_15m as rules
 import m15_decisions
+import outbox_15m
 import signal_engine_15m as engine
 import signal_tracker as st
 
@@ -169,6 +170,20 @@ def register_m15_signal(signal, market, now=None, get_quote=None,
             (spread + 2.0 * config.CRYPTO_FEE_RATE * float(signal["entry"]))
             / risk if risk > 0 else None)
 
+    not_after = prepared["activation_not_before"]
+
+    def on_created(conn, new_signal_id):
+        # Same transaction as the signal: the notification is queued and
+        # the decision becomes PUBLISHED atomically with the registration.
+        # PUBLISHED means "registered and queued for Telegram", NOT
+        # "delivered": delivery has its own state in m15_outbox.
+        outbox_15m.enqueue_in_txn(conn, new_signal_id, market, prepared,
+                                  deadline, not_after, now=now)
+        m15_decisions.finish_in_txn(
+            conn, *_decision_key(signal, market),
+            m15_decisions.PUBLISHED, "published_queued",
+            signal_id=new_signal_id)
+
     try:
         signal_id, created = (register or st.register_signal_ex)(
             prepared,
@@ -178,7 +193,8 @@ def register_m15_signal(signal, market, now=None, get_quote=None,
             entry_time=now.isoformat(),
             entry_mode="LIMIT",
             entry_deadline=deadline.isoformat(),
-            activation_not_before=prepared["activation_not_before"],
+            activation_not_before=not_after,
+            on_created=on_created,
         )
 
     except st.SignalRejected as exc:
@@ -187,11 +203,10 @@ def register_m15_signal(signal, market, now=None, get_quote=None,
     if not created:
         return _reject(signal, market, "duplicate_key")
 
+    m15_decisions.OWNED.discard(_decision_key(signal, market))
     engine.record(market, signal["symbol"], "published",
                   direction=direction, signal_id=signal_id,
                   seconds_left=round(left))
-    _finish(signal, market, m15_decisions.PUBLISHED, "published",
-            signal_id=signal_id)
 
     return {
         "status": "registered",

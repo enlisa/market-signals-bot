@@ -1,120 +1,163 @@
-# M15_ONLY_V1: technical plan for historical validation
+# M15_ONLY_V1: historical validation (what exists, what does not)
 
-STATUS: CODE AND TESTS PREPARED, NOTHING RUN. `shadow_backfill_15m.py` and
-`shadow_simulator_15m.py` exist and are tested on SYNTHETIC data only. They
-are not wired into `validation_job.py`, no historical simulation was started
-and no result exists. Every execution step needs separate approval. The
-LEGACY pipeline files are unchanged (SHA-256 pinned in
-`tests/test_m15_validation.py`).
+STATUS: CODE, RUNNER AND TESTS PREPARED. NOTHING HAS BEEN RUN ON MARKET DATA.
+Every test uses SYNTHETIC candles in temporary folders. No historical
+simulation was started and no result exists. A run needs a separate written
+approval (the runner refuses to start without `--approval-ref`). The LEGACY
+pipeline files are unchanged (SHA-256 pinned in `tests/test_m15_validation.py`
+and `tests/test_m15_runner.py`).
 
-Rules applied in the replay (as `signal_tracker.can_register`): one open
-signal per symbol (open until the live system KNOWS it is finished, i.e. the
-closing of its last candle) and a 30-minute cooldown counted from the
-stored exit time (candle open for stop/TP3/cancel, deadline for an expiry).
-Candidates cancelled before registration (reaction time, price already
-passed) block nothing. Prefix tests prove the rule outcome of each candidate
-uses only information available at its publication time.
+This document describes the code as it is. Delivery, the two-minute rule and
+the request budget are in `docs/M15_DELIVERY_AND_BUDGET.md`.
 
-Known limits of the prepared code: the live Binance bid/ask check is
-approximated with the last closed 1m close (at most 180 s old); the live
-monitor can learn about a finished signal up to ~60 s later than the replay;
-the entry cost for a pending fill is the conservative market-style
-ESTIMATE; Forex session filtering is not applied; `validation_job.py
---strategy` dispatch is not implemented.
+## 1. Components
 
-## 1. Why the current pipeline cannot be reused as it is
-
-| Where | What it assumes (LEGACY) | Problem for 15M |
+| File | Role | Status |
 |---|---|---|
-| `shadow_backfill.backfill` | replays `signal_engine.analyze_symbol` / `forex_signal_engine.analyze_forex_symbol` every `step_minutes` (5 or 15) | calls the LEGACY engines; 15M needs `strategy_15m.analyze_15m` once per closed 15m candle |
-| `shadow_ledger` hook | records a candidate with `signal_time` = candle time of a 1m-driven decision | `signal_engine_15m` never calls it; there is no 15M candidate record, so rejected candidates (below 70, price passed, no reaction) are not stored |
-| `shadow_simulator._simulate` (l. 259, 291) | `entry_time = signal_time + 1 min`; reads 1m candles with `open_time > signal_time`; entry is a MARKET fill at `entry` | if `signal_time` were the 15m OPEN, minutes 10:01-10:14 INSIDE the signal candle would be replayed after the "entry" (look-ahead); even with `signal_time` = candle close the fill model is wrong: the 15M entry is a fixed-price PENDING order with a 2-minute activation cutoff, a stop-before-entry cancellation and a 15-minute deadline |
-| `shadow_validate.anchor_time` / `validate_signals` | published signals are replayed from the stored `entry_time` floor to the minute | for a published M15 LIMIT signal `entry_time` is the FILL candle, so the fill candle itself is skipped and the pre-fill window is ignored |
-| `cost_model` | market-style entry (fee + slippage + half spread both ways) | a limit/pending entry has a different cost; the assumption must be decided, not copied |
+| `strategy_15m.py` | pure decision function `analyze_15m` (also used by the live scanner) | used live and in replay |
+| `entry_rules_15m.py` | pure entry rules: reaction time, approach check, activation cutoff, `evaluate_entry` | used live and in replay |
+| `shadow_backfill_15m.py` | `replay_decisions` (one decision per 15m close), `simulate_signals` (live one-open-signal + 30 min cooldown rules), `summarize` | prepared, tested on synthetic data |
+| `shadow_simulator_15m.py` | `simulate_m15_candidate`: publication, reaction, approach, pending fill, position replay | prepared, tested on synthetic data |
+| `validation_runner_15m.py` | runner: guards, manifest, SHA-256, `STATUS.json` COMPLETE/FAILED, `--verify` | prepared, tested on synthetic data |
+| `validation_job.py` | LEGACY runner (`run1`) | unchanged; there is NO `--strategy` flag and no dispatch to M15 |
+| `shadow_validate.py`, `shadow_backfill.py`, `shadow_simulator.py` | LEGACY | unchanged; M15 reuses `ClosedView`, `prepare_candles`, `CandleStore` and `_simulate` by import only |
 
-## 2. Design (additive; LEGACY code paths stay byte-identical)
+Not implemented (and not planned unless approved): an M15 branch inside
+`shadow_validate.validate_signals`; comparing stored M15 signals with a
+replay; a Forex replay.
 
-New modules, so `shadow_simulator.py`, `shadow_backfill.py` and
-`shadow_validate.py` are not edited except for one dispatch line each:
+## 2. How the replay works (as coded)
 
-1. `shadow_backfill_15m.py`
-   * Uses `ClosedView.frame(15, t, limit)` with `t` = each 15m CLOSE time
-     (`side="right"` already returns only candles with `close_time <= t`).
-   * Calls the pure `strategy_15m.analyze_15m(frame, symbol, market, now=t)`
-     (the same function the live scanner calls; no re-implementation).
-   * Records EVERY gate-passing candidate, qualified or not, with reason
-     (`no_direction` counts only), score, breakdown, entry, SL, TP1-3,
-     `candle_open`, `candle_close`, `valid_until`. Scratch SQLite only.
-2. `shadow_simulator_15m.py`
-   * `published_at = candle_close + latency` (latency is a parameter,
-     reported at 0 s, 30 s and 60 s; live scans every 60 s).
-   * Reaction check: `entry_rules_15m.reaction_ok(published_at, valid_until)`.
-   * Approach check: the CLOSE of the last 1m candle closed at or before
-     `published_at` through `entry_rules_15m.approach_ok`. Binance bid/ask
-     history does not exist, so this approximates the live quote check; the
-     report must say so.
-   * Entry replay: call `entry_rules_15m.evaluate_entry` on the 1m candles
-     (the same pure function the unit tests tie to the tracker), so
-     simulator and live rules cannot drift apart.
-   * After the fill: replay as the tracker does (fill candle evaluated as a
-     post-entry candle, stop priority, TP1/TP2/TP3, MAX_HOLD counted FROM
-     THE FILL, `TIMEOUT` at the last close). Reuse `_priced` and
-     `cost_model` unchanged except for the entry-cost decision below.
-3. `validation_job.py`: new flag `--strategy M15_ONLY_V1` (default unchanged =
-   LEGACY, so `run1` is reproducible). All existing refusals stay: no bot
-   DB, no Telegram token, no network, candle files and `manifest.json`
-   read-only, SHA-256 before and after, status COMPLETE only when everything
-   finishes.
-4. `shadow_validate.validate_signals`: for rows whose strategy is
-   `M15_ONLY_V1`, anchor at `activation_not_before` and replay the PENDING
-   window (not at the fill candle).
+1. `CandleStore` reads the 1m CSV files (read only).
+2. `replay_decisions`: for every 15m close `t` it takes `ClosedView.frame(15,
+   t, limit)` (candles with `close_time <= t` only; `limit` =
+   `CRYPTO_CANDLE_LIMIT`, so early decisions see fewer candles than live) and
+   calls `strategy_15m.analyze_15m(window, symbol, market, now=t)`. Every row
+   keeps its reason (`qualified`, `score_below_threshold`, `no_direction`,
+   `indicators_not_ready`, `INSUFFICIENT_DATA`...). Rows are Python objects in
+   memory; nothing is written to SQLite by the replay.
+3. `simulate_signals` handles qualified rows chronologically per symbol. A
+   candidate is refused as `open_signal_exists` or `cooldown` exactly like
+   `signal_tracker.can_register`, using only what the live system would know
+   at publication time (`live_status`: `known_at`, `exit_time`).
+4. `simulate_m15_candidate` (per candidate, `now` = end of data):
+   * `published_at` = candle close + latency (parameter);
+   * reaction: `reaction_ok(published_at, deadline)`, else CANCELLED;
+   * approach: close of the last 1m candle closed at `published_at`, at most
+     180 s old (`price_at`), through `approach_ok`, else CANCELLED;
+   * entry: `entry_rules_15m.evaluate_entry` on 1m candles; only candles
+     opening after `floor(published_at + 2 min)` can fill; stop first or
+     entry+stop in one candle CANCELS; no fill by the deadline EXPIRES;
+   * position: the LEGACY `_simulate` (`legacy._simulate`) starting AT the
+     fill candle (evaluated as a post-entry candle), holding time counted
+     from the fill. (Earlier drafts called this `_priced`; the code calls
+     `_simulate`.)
+   * a gap in the pending window or position is `INSUFFICIENT_DATA`, never
+     interpolated.
+5. `summarize` counts every stage and reports gross R, estimated net R and
+   profit factor, always labelled DESCRIPTIVE ONLY.
 
-## 3. Look-ahead rules (each one gets a test BEFORE any run)
+## 3. The runner (`validation_runner_15m.py`)
 
-1. Decision at `t` sees only candles with `close_time <= t`; indicators are
-   computed on that frame only.
-2. Changing or deleting every candle after `t` must not change any decision
-   at `t` (mutation test on the 1m store).
-3. Backfill decision at `t` equals what `signal_engine_15m` returns for the
-   same frame (equivalence test: replay vs live code path).
-4. `signal_time` for 15M is the candle CLOSE; the simulator never uses
-   `signal_time + 1 min` for 15M.
-5. A 1m candle may fill the entry only if `open_time > floor(published_at +
-   2 min)` and `open_time + 1 min <= deadline`.
-6. Simulator and tracker give the same event for the same synthetic 1m
-   sequences (fill, stop-first, same-candle ambiguity, expiry, gap).
-7. Threshold (70), weights, RSI gates, ATR bands are FROZEN before the first
-   run. No parameter is tuned on the data that is then reported.
-8. Warm-up: `M15_MIN_CANDLES = 250` (62.5 h). Decisions before the warm-up
-   are INSUFFICIENT_DATA and excluded, never filled with LEGACY data.
-9. Gaps in 1m data inside a pending window or a position: `INSUFFICIENT_DATA`
-   (existing behaviour), never interpolated.
+```
+python validation_runner_15m.py --run-name NAME --data-label REAL|SYNTHETIC \
+    --approval-ref TEXT [--latency-seconds 0,30,60] [--days N]
+python validation_runner_15m.py --verify RUN_FOLDER
+```
 
-## 4. Decisions needed from the owner (not assumed)
+Fixed locations (same as `validation_job.py`): candles `/data/candles`
+(read only), outputs `/data/validation/<run-name>` (new folder, never
+reused). CRYPTO only.
 
-* Entry cost for a pending/limit fill (fee side, slippage 0 or not).
-* Latency grid (0/30/60 s proposed).
-* Data length. 30 days of 1m data give about 2,880 15m candles per symbol;
-  after the warm-up this yields very few qualified signals, far too few for
-  any conclusion. A 365-day collection would be needed and is NOT approved.
-* Whether Forex is included (needs the Twelve Data key and a collector run;
-  not approved).
+Refusals (exit 2, nothing created): missing `--run-name`, `--data-label` or
+`--approval-ref`; latency outside 0..600 s; a bot variable present
+(`TELEGRAM_BOT_TOKEN`, `DATABASE_PATH`, `ADMIN_CHAT_IDS`, `SHADOW_ENABLED`);
+missing candle folder or `manifest.json`; a candle file without a manifest
+entry or whose SHA-256 differs from it; a SQLite file in the candle folder;
+an existing run folder. There is no command-line option for any strategy
+parameter (score threshold, ATR multiple, weights, TP multiples): the code and
+configuration are used exactly as they are.
 
-## 5. Reporting rules
+Run life cycle in `STATUS.json`:
 
-Counts per stage (candidates, below threshold, no reaction time, price passed,
-filled, expired, stop-before-entry, ambiguous, closed by result), fill rate,
-gross R, estimated net R, profit factor and drawdown per symbol, with sample
-sizes and the sentence: DESCRIPTIVE ONLY, synthetic or historical, not
-evidence of profitability. A run that does not finish COMPLETE is not
-presented as valid.
+| Status | Meaning |
+|---|---|
+| RUNNING | started. If no process works on it, the run was interrupted: not valid |
+| COMPLETE | written LAST, only after every check below passed |
+| FAILED | exception, no decision evaluated, an input file not processed, or a failure while hashing/writing. No `report/` exists; a half-written one is renamed `report_INCOMPLETE` |
+| CANDLES_CHANGED | a candle file's SHA-256, size or mtime changed (exit 3). Report withheld |
 
-## 6. Effort and order
+COMPLETE requires: all input files processed; at least one decision
+evaluated; candle files identical before and after (SHA-256, size, mtime,
+also watched while the run goes); `report.json`, `report.md` and the
+per-latency result files written; `SHA256SUMS` written and every file
+re-hashed; `manifest.json` written and `MANIFEST.sha256` equal to its hash;
+`report/` in its final place; STATUS carries `manifest_sha256`.
 
-1. Equivalence and no-look-ahead tests (synthetic data, no network).
-2. `shadow_backfill_15m.py` and `shadow_simulator_15m.py` with their tests.
-3. Dispatch in `validation_job.py`, tests for refusals and LEGACY identity
-   (a golden test that the LEGACY path produces identical output on a fixed
-   synthetic data set).
-4. Owner approval, then one validation run on the existing 30-day candles
-   (descriptive, small sample) in the test project only.
+`manifest.json` records: complete flag, strategy, runner version, run name,
+approval reference, data label, start/finish, latencies, `--days`, the
+parameters in force (every `M15_*` setting, `ATR_MULTIPLIER`,
+`TP_MULTIPLES`, cooldown, hold limit, fee rate, candle limit, entry model),
+SHA-256 of every code file involved (strategy, entry rules, replay,
+simulator, cost model, indicators, config, the runner itself), the SHA-256
+before and after and the source of every input file, and the SHA-256 of
+every output file.
+
+`--verify RUN_FOLDER` re-checks all of it later: status, `report/` present,
+`SHA256SUMS`, `MANIFEST.sha256`, the manifest's `complete` flag, input hashes
+before = after, and (when the candle folder is available) that the input
+files are still the ones used. Any problem means NOT VALID.
+
+A run labelled SYNTHETIC says "not a market result" in its report and on the
+console. A run that does not end COMPLETE must not be presented as valid.
+
+## 4. Look-ahead rules and where each is tested
+
+| # | Rule | Test (`tests/test_m15_validation.py`) |
+|---|---|---|
+| 1 | decision at `t` sees only candles closed at `t` | `test_replay_uses_only_closed_15m_candles_at_each_time` |
+| 2 | changing/deleting candles after `t` changes no decision at `t` | `test_decisions_do_not_depend_on_anything_after_the_decision_time` |
+| 3 | replay decision = live scanner decision | `test_replayed_decision_equals_the_live_scanner_decision` |
+| 4 | `signal_time` is the candle close, never open + 1 min | `test_no_decision_input_comes_from_the_entry_or_position_candles` |
+| 5 | fill only after `floor(published_at + 2 min)` | `test_candles_before_publication_plus_two_minutes_never_fill` |
+| 6 | simulator = tracker on the same sequences | `test_simulator_matches_the_live_tracker` |
+| 7 | threshold 70, weights, gates frozen | no parameter option in the runner; values recorded in the manifest |
+| 8 | warm-up: decisions before `M15_MIN_CANDLES` are `INSUFFICIENT_DATA` | `test_replay_produces_candidates_and_records_every_reason` |
+| 9 | gaps are `INSUFFICIENT_DATA` | `test_gap_inside_the_entry_window_is_insufficient_data` |
+| 10 | position rules (one open, cooldown) use only what was known at publication | `test_rules_use_only_what_was_known_at_publication_time`, `test_replay_rules_match_the_live_tracker_on_the_same_sequence` |
+| 11 | a result does not depend on candles after its last event | `test_a_final_result_does_not_depend_on_candles_after_its_last_event` |
+
+## 5. Known limits (the replay is NOT yet a reliable validation)
+
+* Approach check uses the last 1m close (<= 180 s old); historical bid/ask
+  does not exist. The fill is a touch of a 1m high/low: no queue, no
+  slippage on the fill.
+* The cost of a pending fill is the LEGACY market-style ESTIMATE
+  (`ESTIMATE_MARKET_STYLE`); it was not re-audited for M15.
+* The live fail-closed behaviour, `DATA_UNAVAILABLE`, monitor lag and
+  Telegram delivery (see the delivery document) are not modelled.
+* 15m candles are rebuilt from 1m candles, not native klines.
+* Early decisions see fewer candles than live (`limit`).
+* 30 days, 3 Crypto symbols, one market regime: very few qualified signals,
+  no out-of-sample period. The threshold 70 was never calibrated and must
+  not be tuned on the same data that is reported.
+* Forex is not validated (no session filter, no spread, no API key).
+* `validation_job.py --strategy` does not exist; the runner is a separate
+  entry point.
+
+## 6. Decisions still needed from the owner (not assumed)
+
+* Entry cost for a pending/limit fill (fee side, slippage or not).
+* Latency grid (default 0/30/60 s).
+* Data length (a 365-day collection is NOT approved).
+* Whether Forex is included (needs the Twelve Data key and a collection run).
+* The written approval reference for a first run, and where it runs (test
+  project only).
+
+## 7. Reporting rules
+
+Counts per stage (candidates, below threshold, no reaction time, price
+passed, filled, expired, stop-before-entry, ambiguous, closed by result),
+fill rate, gross R, estimated net R, profit factor, with sample sizes and the
+sentence: DESCRIPTIVE ONLY, not evidence of profitability. Synthetic output
+is never reported as a market result.

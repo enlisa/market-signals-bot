@@ -63,7 +63,8 @@ def test_m15_mode_monitors_forex_every_60_seconds(bot, monkeypatch):
 
     assert jobs() == {
         "crypto_scan": (60, 10), "forex_scan": (60, 20),
-        "crypto_monitor": (60, 30), "forex_monitor": (60, 45)}
+        "crypto_monitor": (60, 30), "forex_monitor": (60, 45),
+        "m15_outbox": (30, 5)}
 
 
 def test_legacy_mode_forex_monitor_stays_at_900_seconds(bot, monkeypatch):

@@ -9,6 +9,7 @@ after the entry is reached.
 
 import pandas as pd
 
+import config
 from notifications import (
     DIRECTION_BADGE, RULE, bold, esc, format_price, format_score_info,
     _header, _levels,
@@ -25,7 +26,13 @@ def format_m15_signal(signal, market):
     direction_name = str(signal["direction"]).upper()
     direction = DIRECTION_BADGE.get(direction_name, direction_name)
     verb = "up to" if direction_name == "LONG" else "down to"
-    minimum = signal.get("min_reaction_minutes", 2)
+    # Every number below comes from the configuration (or from the signal
+    # itself), never from a literal in this text.
+    minimum = config.M15_MIN_REACTION_MINUTES
+    atr_multiple = signal.get("atr_multiplier", config.ATR_MULTIPLIER)
+    tp_multiples = tuple(signal.get("tp_multiples", config.TP_MULTIPLES))
+    rr = signal.get("risk_reward", tp_multiples[-1])
+    tp_text = " / ".join(f"{m:g}R" for m in tp_multiples)
 
     return (
         f"{_header(market)}\n"
@@ -43,10 +50,13 @@ def format_m15_signal(signal, market):
         f"The entry is a FIXED price. It opens only if price trades "
         f"{verb} the entry before the deadline; otherwise the signal "
         "expires (no position, no loss). The entry is not refreshed. "
-        "TP/SL events follow only an ENTRY ACTIVATED message. "
-        f"At least {minimum} min of reaction time were left at "
-        "publication.\n\n"
-        f"⚖️ Risk/Reward to TP3: 1:4 · SL = 1.5 × ATR(15m)\n"
+        "TP/SL events follow only an ENTRY ACTIVATED message.\n"
+        f"⏱ The bot sends this only while at least {minimum:g} min remain "
+        "before the deadline (checked when sending). Telegram delivery "
+        "delay is not included, so your time may be shorter; no reaction "
+        "time is guaranteed.\n\n"
+        f"⚖️ Risk/Reward to TP3: 1:{float(rr):g} · TP1/TP2/TP3 = "
+        f"{tp_text} · SL = {float(atr_multiple):g} × ATR(15m)\n"
         f"RSI (15m): {esc(signal.get('rsi', 'N/A'))}\n\n"
         f"{esc(format_score_info(signal))}\n"
         "Quality Score is a heuristic count of agreeing conditions, "

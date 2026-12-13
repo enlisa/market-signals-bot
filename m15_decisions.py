@@ -222,6 +222,22 @@ def end_attempt_failed(strategy, market, symbol, candle_open, reason,
     return row["decision"] if row else None
 
 
+def finish_in_txn(conn, strategy, market, symbol, candle_open, decision,
+                  reason, detail=None, signal_id=None, now=None):
+    """finish() inside a transaction the caller already holds."""
+    cursor = conn.execute(
+        "UPDATE m15_decisions SET decision = ?, reason = ?, "
+        "detail = COALESCE(?, detail), signal_id = ?, updated_at = ? "
+        "WHERE strategy = ? AND market = ? AND symbol = ? "
+        "AND candle_open = ? AND decision = ?",
+        (decision, reason, _detail(detail), signal_id, _stamp(now),
+         strategy, str(market).upper(), symbol, str(candle_open),
+         QUALIFIED),
+    )
+
+    return cursor.rowcount == 1
+
+
 def finish(strategy, market, symbol, candle_open, decision, reason,
            detail=None, signal_id=None, now=None, path=None):
     """
@@ -232,17 +248,9 @@ def finish(strategy, market, symbol, candle_open, decision, reason,
     db.ensure_ready(path)
 
     with db.transaction(path) as conn:
-        cursor = conn.execute(
-            "UPDATE m15_decisions SET decision = ?, reason = ?, "
-            "detail = COALESCE(?, detail), signal_id = ?, updated_at = ? "
-            "WHERE strategy = ? AND market = ? AND symbol = ? "
-            "AND candle_open = ? AND decision = ?",
-            (decision, reason, _detail(detail), signal_id, _stamp(now),
-             strategy, str(market).upper(), symbol, str(candle_open),
-             QUALIFIED),
-        )
-
-        updated = cursor.rowcount == 1
+        updated = finish_in_txn(conn, strategy, market, symbol,
+                                candle_open, decision, reason, detail,
+                                signal_id, now)
 
     OWNED.discard(_key(strategy, market, symbol, candle_open))
 

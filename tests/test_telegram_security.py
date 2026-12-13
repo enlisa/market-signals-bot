@@ -466,7 +466,7 @@ def test_startup_command_python_main_py(tmp_path):
 
     assert r.returncode == 0, out
     assert "STUB run_polling called" in out
-    assert "Database migrated to v6" in out
+    assert "Database migrated to v7" in out
     assert "Backup verified" in out
     assert "Administrator commands restricted to 1 id(s)" in out
     assert TOKEN not in out and "td-key-123456" not in out
