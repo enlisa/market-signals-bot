@@ -132,3 +132,67 @@ def test_shadow_flag_in_the_log_follows_the_environment_default(
     monkeypatch.setattr(config, "SHADOW_ENABLED", fresh.SHADOW_ENABLED)
     bot.main()
     assert "shadow_enabled=False" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------
+# admin id COUNTS in the startup line (never the values)
+# ---------------------------------------------------------------------
+
+def startup_line(capsys):
+    line = [l for l in capsys.readouterr().err.splitlines()
+            if "Startup diagnostics" in l]
+    assert len(line) == 1
+    return line[0]
+
+
+@pytest.mark.parametrize("ids,users,groups", [
+    (frozenset(), 0, 0),
+    (frozenset({123456789}), 1, 0),
+    (frozenset({123456789, 987654321}), 2, 0),
+    (frozenset({-1001234567890}), 0, 1),
+    (frozenset({123456789, -1001234567890, -555}), 1, 2),
+])
+def test_startup_logs_only_counts_of_admin_user_and_group_ids(
+        bot, monkeypatch, capsys, ids, users, groups):
+    import config
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", ids)
+    bot.main()
+    line = startup_line(capsys)
+    assert f"admin_user_ids={users} " in line
+    assert f"admin_group_ids={groups} " in line
+    assert f"admin_ids_configured={bool(ids)}" in line
+
+
+def test_startup_never_logs_an_admin_id_value(bot, monkeypatch, capsys):
+    import config
+    values = {246813579, 975318642, -1007654321098}
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset(values))
+    bot.main()
+    out = capsys.readouterr()
+    for value in values:
+        assert str(value) not in out.err + out.out
+        assert str(abs(value)) not in out.err + out.out
+
+
+def test_the_existing_admin_user_keeps_access(bot, monkeypatch):
+    import config
+    from types import SimpleNamespace
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset({123456789}))
+    admin = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123456789),
+        effective_chat=SimpleNamespace(id=123456789, type="private"))
+    other = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=1, type="private"))
+    assert bot.is_authorized(admin) and bot.users_authorized(admin)
+    assert bot.export_authorized(admin)
+    assert not bot.is_authorized(other)
+    assert bot.admin_id_counts() == (1, 0)
+
+
+def test_counts_helper_returns_no_values(bot, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset({42, -7}))
+    result = bot.admin_id_counts()
+    assert result == (1, 1)
+    assert all(isinstance(x, int) for x in result)
