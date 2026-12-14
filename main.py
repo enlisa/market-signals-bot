@@ -11,6 +11,7 @@ import os
 import sys
 import asyncio
 import functools
+import io
 import json
 import logging
 import tempfile
@@ -39,7 +40,8 @@ from forex_signal_engine import scan_forex_market
 from signal_engine_15m import scan_market_15m, scan_forex_market_15m
 from publish_15m import register_m15_signal
 import outbox_15m
-from notifications_15m import format_m15_signal
+from notifications_15m import format_m15_signal, format_m15_delivery
+import signal_card
 
 from market_data import get_market_data, get_book_ticker
 from forex_data import get_forex_data
@@ -515,6 +517,38 @@ async def broadcast(application, message):
 # M15_ONLY: DURABLE OUTBOX DELIVERY
 # =========================================================
 
+async def m15_card_for(message):
+    """
+    (PNG bytes, HTML caption) of the Premium Signal Card for this message,
+    built once per message in a worker thread. (None, None) means: send the
+    text message (card disabled, no signal attached, Pillow or a font
+    missing, any rendering error).
+    """
+    if getattr(message, "signal", None) is None \
+            or not signal_card.card_enabled():
+        return None, None
+
+    if hasattr(message, "card_done"):
+        return message.card_png, message.card_caption
+
+    png = caption = None
+
+    try:
+        png = await asyncio.to_thread(
+            signal_card.render_signal_card, message.signal, message.market)
+        caption = signal_card.card_caption(message.signal, message.market)
+    except Exception as exc:
+        # Never lose a notification because of a picture.
+        logger.warning("M15 card not built (%s); sending text instead",
+                       type(exc).__name__)
+        png = caption = None
+
+    message.card_png, message.card_caption = png, caption
+    message.card_done = True
+
+    return png, caption
+
+
 async def send_m15_message(application, chat_id, message, still_timely):
     """
     One recipient, with the outcome classified for the outbox:
@@ -525,15 +559,27 @@ async def send_m15_message(application, chat_id, message, still_timely):
       LATE     the time rules no longer allowed a (re)try.
       UNKNOWN  timeout / network error: it may or may not have arrived.
                It is NOT retried, so no duplicate can result.
+
+    The Premium Signal Card (a photo with a short caption) is used when it
+    could be built; if Telegram definitely rejects the photo or its caption
+    the text message is sent instead. A timeout of the photo is UNKNOWN
+    like any other and is never followed by a text resend.
     """
+    png, caption = await m15_card_for(message)
+    use_photo = png is not None
     plain = False
 
-    for _ in range(3):
+    for _ in range(5 if use_photo else 3):
         if not still_timely():
             return outbox_15m.D_LATE
 
         try:
-            if plain:
+            if use_photo:
+                await application.bot.send_photo(
+                    chat_id=chat_id, photo=io.BytesIO(png),
+                    caption=strip_tags(caption) if plain else caption,
+                    parse_mode=None if plain else "HTML")
+            elif plain:
                 await application.bot.send_message(
                     chat_id=chat_id, text=strip_tags(message))
             else:
@@ -564,6 +610,13 @@ async def send_m15_message(application, chat_id, message, still_timely):
                     plain = True        # markup rejected: not sent
                     continue
 
+                if use_photo:
+                    # The photo itself was rejected: not sent. Use the
+                    # text message instead.
+                    use_photo = False
+                    plain = False
+                    continue
+
                 return outbox_15m.D_FAILED
 
             logger.warning("M15 Telegram send outcome unknown: %s", name)
@@ -584,7 +637,7 @@ async def deliver_m15_signal(application, signal_id, market):
         signal_id,
         send_one,
         subscribers,
-        lambda payload: format_m15_signal(payload, market),
+        lambda payload: format_m15_delivery(payload, market),
         pause=BROADCAST_DELAY_SECONDS,
     )
 

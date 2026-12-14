@@ -552,6 +552,7 @@ def test_adapter_stops_retrying_when_the_rules_no_longer_hold(bot):
 @pytest.mark.pending_model
 def test_m15_signal_goes_through_the_outbox_not_broadcast(
         bot, monkeypatch, tmp_db):
+    monkeypatch.setenv("M15_SIGNAL_CARD", "0")      # this test: text path
     monkeypatch.setattr(config, "STRATEGY_MODE", "M15_ONLY")
     monkeypatch.setitem(config.COOLDOWN_MINUTES, "CRYPTO", 0)
     with_crafted(monkeypatch, crafted("LONG", close=100.0, atr=2.0))

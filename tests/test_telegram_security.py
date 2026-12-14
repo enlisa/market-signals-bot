@@ -646,6 +646,8 @@ def test_environment_variable_names_are_backward_compatible():
         # Experimental 15M-only strategy (all optional, LEGACY default).
         "STRATEGY_MODE", "M15_MIN_CANDLES", "M15_MIN_SCORE",
         "M15_ENTRY_VALIDITY_MINUTES", "M15_MIN_REACTION_MINUTES",
+        # Premium Signal Card kill switch (optional, default: card on).
+        "M15_SIGNAL_CARD",
     }
 
     assert existing <= names

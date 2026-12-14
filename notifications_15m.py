@@ -133,3 +133,22 @@ def format_m15_signal(signal, market):
     ]
 
     return head + "\n\n" + "\n\n".join(sections)
+
+
+class M15Message(str):
+    """
+    The text message (also the fallback) that remembers the signal it was
+    built from, so the Telegram adapter can send the Premium Signal Card
+    instead. It behaves as an ordinary string everywhere else.
+    """
+
+    signal = None
+    market = None
+
+
+def format_m15_delivery(signal, market):
+    message = M15Message(format_m15_signal(signal, market))
+    message.signal = dict(signal)
+    message.market = str(market).upper()
+
+    return message
