@@ -450,11 +450,11 @@ class Msg:
         self.replies.append(text)
 
 
-def command(bot, monkeypatch, arg, user=1, admins=(1,)):
+def command(bot, monkeypatch, arg, user=1, admins=(1,), message=True):
     monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset(admins))
     msg = Msg()
     update = type("U", (), {
-        "message": msg,
+        "message": msg if message else None,
         "effective_user": type("P", (), {"id": user})(),
         "effective_chat": type("C", (), {"id": user, "type": "private"})(),
     })()
@@ -464,16 +464,81 @@ def command(bot, monkeypatch, arg, user=1, admins=(1,)):
     return msg.replies
 
 
-def test_v1e1preview_command_is_admin_only_and_toggles(
-        bot, monkeypatch, tmp_db):
-    assert command(bot, monkeypatch, "off", user=2) == []     # not admin
-    assert pv.stand_down_active() is False
-    assert command(bot, monkeypatch, "off", admins=()) == []  # fail closed
+REFUSAL = "This command is restricted to the administrator."
 
+
+def test_v1e1preview_admin_status_and_toggle(bot, monkeypatch, tmp_db):
+    assert "V1-E1 PREVIEW – PAPER ONLY" in command(bot, monkeypatch, None)[0]
+    assert "Kill switch: off" in command(bot, monkeypatch, "status")[0]
     assert "Kill switch: ON" in command(bot, monkeypatch, "off")[0]
     assert pv.stand_down_active() is True
+    assert "Kill switch: ON" in command(bot, monkeypatch, "status")[0]
     assert "Kill switch: off" in command(bot, monkeypatch, "on")[0]
-    assert "V1-E1 PREVIEW – PAPER ONLY" in command(bot, monkeypatch, None)[0]
+    assert pv.stand_down_active() is False
+    # an unknown argument is a plain status and changes nothing
+    assert "Kill switch: off" in command(bot, monkeypatch, "banana")[0]
+
+
+def test_v1e1preview_refuses_a_non_admin_with_the_standard_text(
+        bot, monkeypatch, tmp_db):
+    assert command(bot, monkeypatch, "off", user=2) == [REFUSAL]
+    assert pv.stand_down_active() is False          # nothing changed
+    assert command(bot, monkeypatch, "status", user=2) == [REFUSAL]
+
+
+def test_v1e1preview_fails_closed_without_configured_admin(
+        bot, monkeypatch, tmp_db):
+    assert command(bot, monkeypatch, "off", admins=()) == [REFUSAL]
+    assert pv.stand_down_active() is False
+
+
+def test_v1e1preview_ignores_an_update_without_message(
+        bot, monkeypatch, tmp_db):
+    # An edited command has no update.message: no exception, no change.
+    assert command(bot, monkeypatch, "off", message=False) == []
+    assert pv.stand_down_active() is False
+
+
+def test_v1e1preview_logs_outcome_without_any_id(
+        bot, monkeypatch, tmp_db, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="MarketScope")
+    command(bot, monkeypatch, "off", user=987654321, admins=(555111222,))
+    command(bot, monkeypatch, "status", user=555111222,
+            admins=(555111222,))
+    text = "\n".join(r.getMessage() for r in caplog.records
+                     if r.getMessage().startswith("v1e1preview"))
+    assert "v1e1preview: received action=off" in text
+    assert "v1e1preview: authorized=no" in text
+    assert "v1e1preview: replied=yes (refused)" in text
+    assert "v1e1preview: received action=status" in text
+    assert "v1e1preview: authorized=yes" in text
+    assert "v1e1preview: replied=yes" in text
+    for secret in ("987654321", "555111222", "restricted", "PAPER"):
+        assert secret not in text
+
+
+def test_v1e1preview_reply_failure_is_logged_not_raised(
+        bot, monkeypatch, tmp_db, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="MarketScope")
+    monkeypatch.setattr(config, "ADMIN_CHAT_IDS", frozenset({1}))
+
+    class Broken:
+        async def reply_text(self, *a, **k):
+            raise RuntimeError("boom with secret-looking text")
+
+    update = type("U", (), {
+        "message": Broken(),
+        "effective_user": type("P", (), {"id": 1})(),
+        "effective_chat": type("C", (), {"id": 1, "type": "private"})(),
+    })()
+    ctx = type("X", (), {"args": []})()
+    asyncio.run(bot.v1e1preview_command(update, ctx))
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "reply could not be sent (RuntimeError)" in text
+    assert "replied=no" in text
+    assert "secret-looking" not in text
 
 
 def test_command_registered_only_in_preview_mode():

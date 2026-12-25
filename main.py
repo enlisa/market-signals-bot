@@ -802,25 +802,61 @@ async def broadcast_events(application, events):
 
 
 async def v1e1preview_command(update, context):
-    """/v1e1preview [on|off|status]: the kill switch. Administrators only."""
-    if not users_authorized(update):
+    """
+    /v1e1preview [on|off|status]: the kill switch. Administrators only.
+
+    A refusal answers with the same text as every other administrator
+    command. Each call writes INFO lines (received, authorized, replied);
+    they hold only the action word (on/off/status) and yes/no results,
+    never an id, a name or the message text.
+    """
+    message = getattr(update, "message", None)
+
+    if message is None:
+        # An edited command carries no `update.message`.
+        logger.info("v1e1preview: ignored (update without a message)")
         return
 
-    arg = (context.args[0].lower() if getattr(context, "args", None)
-           else "status")
+    args = getattr(context, "args", None) or []
+    arg = str(args[0]).lower() if args else "status"
+    action = arg if arg in ("on", "off") else "status"
 
-    if arg == "off":
+    logger.info("v1e1preview: received action=%s", action)
+
+    authorized = users_authorized(update)
+    logger.info("v1e1preview: authorized=%s", "yes" if authorized else "no")
+
+    if not authorized:
+        replied = await _reply_logged(message, NOT_AUTHORIZED_TEXT)
+        logger.info("v1e1preview: replied=%s (refused)",
+                    "yes" if replied else "no")
+        return
+
+    if action == "off":
         await asyncio.to_thread(preview_v2.set_stand_down, True)
-    elif arg == "on":
+    elif action == "on":
         await asyncio.to_thread(preview_v2.set_stand_down, False)
 
     stood = await asyncio.to_thread(preview_v2.stand_down_active)
     counts = await asyncio.to_thread(preview_v2.summary)
-    await update.message.reply_text(
+    replied = await _reply_logged(
+        message,
         "V1-E1 PREVIEW – PAPER ONLY\n"
         f"Mode: {config.PUBLISH_MODE}\n"
         f"Kill switch: {'ON (silent)' if stood else 'off'}\n"
         f"Decisions: {counts or 'none'}")
+    logger.info("v1e1preview: replied=%s", "yes" if replied else "no")
+
+
+async def _reply_logged(message, text):
+    """Reply and report the outcome; only the exception CLASS is logged."""
+    try:
+        await message.reply_text(text)
+        return True
+    except Exception as exc:
+        logger.warning("v1e1preview reply could not be sent (%s).",
+                       type(exc).__name__)
+        return False
 
 
 # =========================================================
