@@ -673,3 +673,130 @@ def test_preview_module_never_touches_the_forward_sample_tables():
     for table in ("tracked_signals", "signal_events", "m15_decisions"):
         assert table not in text, table
     assert "UPDATE m15_outbox" not in text   # only outbox_15m.suppress
+
+
+# ---- follow-ups of V1 signals that were SENT before the switch (option A)
+
+LEGACY_HEAD = "🧪 <b>V1-E1 PREVIEW – PAPER ONLY</b>\nFollow-up of a V1 signal"
+
+
+def follow_up(bot, monkeypatch, events, subscribers=(11, 12, 13)):
+    monkeypatch.setattr(config, "PUBLISH_MODE", "V1E1_PREVIEW")
+    monkeypatch.setattr(bot, "format_event", lambda e: "EVENT %s" % e["type"])
+    monkeypatch.setattr(bot, "BROADCAST_DELAY_SECONDS", 0)
+    monkeypatch.setattr(bot.NOTIFICATION_GUARD, "filter_new", lambda e: e)
+    fake = FakeBot()
+    asyncio.run(bot.broadcast_events(App(fake), events))
+
+    return fake
+
+
+def test_legacy_followup_goes_only_to_chats_with_a_v1_sent(
+        bot, monkeypatch, tmp_db):
+    make_outbox(tmp_db, 7, ob.SENT, [(11, "SENT"), (12, "UNKNOWN"),
+                                     (13, "FAILED"), (14, "BLOCKED"),
+                                     (15, "PENDING"), (16, "SENDING")])
+    fake = follow_up(bot, monkeypatch, [event_of(7, "TP2")])
+
+    assert [c["chat_id"] for c in fake.calls] == [11]
+    text = fake.calls[0]["text"]
+    assert text.startswith(LEGACY_HEAD)
+    assert "sent before the switch" in text
+    assert text.endswith("EVENT TP2")
+    assert "Not a V1-E1 preview signal" in text
+
+
+def test_legacy_followup_partial_delivery_row_still_counts_sent_chats(
+        bot, monkeypatch, tmp_db):
+    # the process stopped while this V1 signal was being delivered
+    make_outbox(tmp_db, 8, ob.SENDING, [(11, "SENT"), (12, "PENDING")])
+    fake = follow_up(bot, monkeypatch, [event_of(8)])
+    assert [c["chat_id"] for c in fake.calls] == [11]
+
+
+def test_suppressed_new_v1_signal_never_gets_a_followup(
+        bot, monkeypatch, tmp_db):
+    sid, _ = prepared_of(monkeypatch)
+    ob.suppress(sid)
+    assert pv.legacy_sent_chats(sid) == []
+    fake = follow_up(bot, monkeypatch, [event_of(sid)])
+    assert fake.calls == []
+
+    # even a stray SENT delivery on a SUPPRESSED row is ignored
+    make_outbox(tmp_db, 20, ob.SUPPRESSED, [(11, "SENT")])
+    assert pv.legacy_sent_chats(20) == []
+    assert follow_up(bot, monkeypatch, [event_of(20)]).calls == []
+
+
+def test_queued_unknown_and_unsent_v1_rows_get_no_followup(
+        bot, monkeypatch, tmp_db):
+    make_outbox(tmp_db, 30, ob.QUEUED)
+    make_outbox(tmp_db, 31, ob.UNKNOWN, [(11, "UNKNOWN")])
+    make_outbox(tmp_db, 32, ob.CANCELLED if hasattr(ob, "CANCELLED") else
+                "CANCELLED")
+    fake = follow_up(bot, monkeypatch, [event_of(30), event_of(31),
+                                        event_of(32), event_of(33)])
+    assert fake.calls == []
+
+
+def test_preview_and_legacy_followups_are_labelled_differently(
+        bot, monkeypatch, tmp_db):
+    make_outbox(tmp_db, 40, ob.SENT, [(11, "SENT")])
+    seed_preview(41, pv.SEND, [(12, pv.D_SENT)])
+    fake = follow_up(bot, monkeypatch, [event_of(40), event_of(41)])
+    by_chat = {c["chat_id"]: c["text"] for c in fake.calls}
+
+    assert by_chat[11].startswith(LEGACY_HEAD)
+    assert by_chat[12].startswith("🧪 <b>V1-E1 PREVIEW – PAPER ONLY</b>\nSource:")
+    assert "sent before the switch" not in by_chat[12]
+    assert pv.followup_targets(40) == {11: "legacy"}
+    assert pv.followup_targets(41) == {12: "preview"}
+
+
+def test_followups_never_write_to_the_forward_sample_or_the_outbox(
+        bot, monkeypatch, tmp_db):
+    sid, _ = prepared_of(monkeypatch)
+    make_outbox(tmp_db, 50, ob.SENT, [(11, "SENT")])
+    tables = ("tracked_signals", "signal_events", "m15_decisions",
+              "m15_outbox", "m15_outbox_deliveries", "subscribers")
+    before = {t: sql(tmp_db, "SELECT * FROM %s ORDER BY 1" % t)
+              for t in tables}
+    follow_up(bot, monkeypatch, [event_of(50), event_of(sid)])
+    after = {t: sql(tmp_db, "SELECT * FROM %s ORDER BY 1" % t)
+             for t in tables}
+    assert before == after
+
+
+def test_v1_mode_followups_are_unchanged_by_the_legacy_path(
+        bot, monkeypatch, tmp_db):
+    make_outbox(tmp_db, 60, ob.SENT, [(11, "SENT")])
+    monkeypatch.setattr(config, "PUBLISH_MODE", "V1")
+    monkeypatch.setattr(bot, "format_event", lambda e: "EVENT %s" % e["type"])
+    monkeypatch.setattr(bot.NOTIFICATION_GUARD, "filter_new", lambda e: e)
+    sent = []
+
+    async def fake_broadcast(application, message):
+        sent.append(message)
+
+    monkeypatch.setattr(bot, "broadcast", fake_broadcast)
+    asyncio.run(bot.broadcast_events(None, [event_of(60)]))
+    assert sent == ["EVENT STOP_LOSS"]          # no label, V1 broadcast
+
+
+def test_legacy_query_is_read_only():
+    text = (ROOT / "preview_v2.py").read_text()
+    start = text.index("def legacy_sent_chats")
+    end = text.index("def legacy_event_text")
+    body = text[start:end]
+    assert "SELECT" in body
+    for verb in ("INSERT", "UPDATE", "DELETE", "REPLACE", "transaction("):
+        assert verb not in body, verb
+
+
+def test_legacy_lookup_is_tied_to_the_same_signal(bot, monkeypatch, tmp_db):
+    make_outbox(tmp_db, 70, ob.SUPPRESSED, [(11, "SENT")])   # stray row
+    make_outbox(tmp_db, 71, ob.SENT, [(12, "SENT")])
+    make_outbox(tmp_db, 72, ob.SENT, [(12, "SENT"), (13, "SENT")])
+    assert pv.legacy_sent_chats(70) == []
+    assert pv.legacy_sent_chats(71) == [12]           # no duplicates
+    assert pv.legacy_sent_chats(72) == [12, 13]

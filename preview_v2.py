@@ -23,6 +23,12 @@ Active only when config.PUBLISH_MODE == "V1E1_PREVIEW". Then:
       - the full message fits in one Telegram message;
       - the validation status is not FAIL (it is INCONCLUSIVE: this is a
         PREVIEW, labelled as such, not a validated strategy).
+  * Follow-ups (fill, stop, TP) go ONLY to chats that really received the
+    signal: preview deliveries confirmed SENT, plus, for signals that V1
+    had already delivered BEFORE the switch, the chats whose V1 delivery is
+    SENT. The latter are labelled as follow-ups of a V1 signal sent before
+    the switch. New V1 signals are SUPPRESSED, never SENT, so they never
+    get a follow-up. This is read-only (SELECT on the V1 outbox).
   * Every decision, sent or silent, is stored with ALL its reasons in the
     v2_preview table, once per signal (a restart never decides twice).
   * The text is the V1 message, unchanged, with a label (and the source
@@ -241,6 +247,51 @@ def sent_chats(signal_id, path=None):
 def was_sent(signal_id, path=None):
     """True only when at least one delivery is confirmed SENT."""
     return bool(sent_chats(signal_id, path))
+
+
+LEGACY_LABEL = "🧪 <b>V1-E1 PREVIEW – PAPER ONLY</b>" + (
+    "\nFollow-up of a V1 signal that was sent before the switch to "
+    "V1-E1 PREVIEW. Not a V1-E1 preview signal.")
+
+
+def legacy_sent_chats(signal_id, path=None):
+    """
+    Chats whose ORIGINAL V1 delivery of this signal is confirmed SENT
+    (m15_outbox_deliveries). Read-only. A suppressed or never-sent V1
+    signal has no SENT delivery, so it has no chats here. PENDING, SENDING,
+    UNKNOWN, FAILED and BLOCKED do not count.
+    """
+    try:
+        db.ensure_ready(path)
+
+        with db.connection(path) as conn:
+            return [r["chat_id"] for r in conn.execute(
+                "SELECT d.chat_id FROM m15_outbox_deliveries d "
+                "JOIN m15_outbox o ON o.signal_id = d.signal_id "
+                "WHERE d.signal_id = ? AND d.state = 'SENT' "
+                "AND o.state != 'SUPPRESSED' ORDER BY d.id",
+                (signal_id,))]
+
+    except Exception:
+        logger.exception("V1 sent chats unreadable: none")
+
+        return []
+
+
+def legacy_event_text(event, formatted):
+    """Follow-up of a V1 signal delivered before the switch, labelled."""
+    return LEGACY_LABEL + "\n" + str(formatted)
+
+
+def followup_targets(signal_id, path=None):
+    """
+    {chat_id: kind} with kind "preview" or "legacy". A chat that has both
+    (should not happen) is treated as "preview".
+    """
+    targets = {c: "legacy" for c in legacy_sent_chats(signal_id, path)}
+    targets.update({c: "preview" for c in sent_chats(signal_id, path)})
+
+    return targets
 
 
 def claim_deliveries(signal_id, chat_ids, now=None, path=None):

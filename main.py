@@ -771,8 +771,9 @@ async def publish_v2_preview(application, signal, market, result):
 
 async def broadcast_events(application, events):
     """Event messages. V1 mode: unchanged. V1E1_PREVIEW: V1 is silent; a
-    follow-up goes only to the chats that CONFIRMED (SENT) the preview of
-    that signal, labelled."""
+    follow-up goes only to chats that really received the signal:
+    a confirmed (SENT) preview, or a V1 delivery confirmed SENT before the
+    switch (labelled as such). Suppressed V1 signals get nothing."""
     for event in NOTIFICATION_GUARD.filter_new(events):
         if not preview_v2.active():
             await broadcast(application, format_event(event))
@@ -780,21 +781,22 @@ async def broadcast_events(application, events):
 
         try:
             signal_id = (event.get("signal") or {}).get("id")
-            chats = [] if signal_id is None else await asyncio.to_thread(
-                preview_v2.sent_chats, signal_id)
-            text = preview_v2.event_text(event, format_event(event)) \
-                if chats else None
+            targets = {} if signal_id is None else await asyncio.to_thread(
+                preview_v2.followup_targets, signal_id)
+            formatted = format_event(event) if targets else None
 
         except Exception:
-            logger.exception("V2 preview follow-up could not be prepared")
-            chats, text = [], None
+            logger.exception("V1-E1 follow-up could not be prepared")
+            targets, formatted = {}, None
 
-        for chat_id in chats:
+        for chat_id, kind in targets.items():
+            text = (preview_v2.event_text(event, formatted)
+                    if kind == "preview"
+                    else preview_v2.legacy_event_text(event, formatted))
             outcome = await send_preview_message(application, chat_id, text)
 
             if outcome != preview_v2.D_SENT:
-                logger.info("V2 preview follow-up not delivered: %s",
-                            outcome)
+                logger.info("V1-E1 follow-up not delivered: %s", outcome)
 
             await asyncio.sleep(BROADCAST_DELAY_SECONDS)
 

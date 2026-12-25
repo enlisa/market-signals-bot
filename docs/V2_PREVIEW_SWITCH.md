@@ -44,9 +44,15 @@ filter E1" and is named V1-E1 PREVIEW. It is never described as a V2 signal:
 - A V1 signal is previewed only if the V2 gate passes (BTC/ETH/SOL, E1,
   geometry, validity <= 15 min, age <= 120 s, daily cap 4, kill switch off,
   fits one message, validation status not FAIL).
-- Follow-ups (fill, stop, TP) go only to chats whose preview delivery is
-  confirmed `SENT`. `UNKNOWN`, `FAILED`, `BLOCKED`, `PENDING`, `SENDING` get
-  nothing. Follow-ups are sent per chat, not broadcast.
+- Follow-ups (fill, stop, TP) go only to chats that really received the
+  signal, per chat (never broadcast):
+  - preview signals: chats whose preview delivery is confirmed `SENT`;
+  - V1 signals that were delivered BEFORE the switch (option A): chats whose
+    original V1 delivery (`m15_outbox_deliveries`) is `SENT`. Their message
+    says "Follow-up of a V1 signal that was sent before the switch to V1-E1
+    PREVIEW. Not a V1-E1 preview signal." This is a read-only lookup.
+  - `UNKNOWN`, `FAILED`, `BLOCKED`, `PENDING`, `SENDING` get nothing, and
+    new V1 signals (state `SUPPRESSED`, no `SENT` delivery) get nothing.
 - Kill switch: `V2_PREVIEW_STAND_DOWN=true` or `/v1e1preview off|on|status`
   (admin only, registered only in this mode). An unreadable state means silent.
 - Default `PUBLISH_MODE=V1` changes nothing. A typo falls back to V1.
