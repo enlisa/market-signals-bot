@@ -66,8 +66,8 @@ def rows(path, sql="SELECT * FROM m15_decisions ORDER BY id"):
 def test_v6_creates_the_table_with_the_unique_key(tmp_db):
     report = db.migrate(tmp_db)
 
-    assert report["applied"] == [1, 2, 3, 4, 5, 6, 7]
-    assert db.LATEST_VERSION == 7
+    assert report["applied"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert db.LATEST_VERSION == 8
     con = sqlite3.connect(str(tmp_db))
     try:
         columns = {r[1] for r in con.execute(
@@ -98,11 +98,11 @@ def test_v6_on_a_v5_legacy_database_only_adds_a_table(tmp_db, monkeypatch):
     sql_before = {t: table_sql(tmp_db, t)
                   for t in ("tracked_signals", "signal_events",
                             "subscribers")}
-    assert db.migration_status(tmp_db)["pending"] == [6, 7]
+    assert db.migration_status(tmp_db)["pending"] == [6, 7, 8]
 
     report = db.migrate(tmp_db)
 
-    assert report["applied"] == [6, 7]
+    assert report["applied"] == [6, 7, 8]
     assert report["backup"]                                # backup first
     after = dump_all(tmp_db)
 
@@ -801,7 +801,7 @@ def test_v6_leaves_every_existing_object_and_value_untouched(
     assert report["backup"]["integrity_check"] == "ok"
     assert original_tables(dump_all(backup)) == data_before
     assert schema_objects(backup) == objects_before
-    # 2. Only the new tables and their indexes were added (v6 + v7).
+    # 2. Only the new tables and their indexes were added (v6 + v7 + v8).
     objects_after = schema_objects(tmp_db)
     added = set(objects_after) - set(objects_before)
     assert added == {("table", "m15_decisions"),
@@ -811,7 +811,15 @@ def test_v6_leaves_every_existing_object_and_value_untouched(
                      ("table", "m15_outbox_deliveries"),
                      ("index", "idx_m15_outbox_state"),
                      ("index", "sqlite_autoindex_m15_outbox_1"),
-                     ("index", "sqlite_autoindex_m15_outbox_deliveries_1")}
+                     ("index", "sqlite_autoindex_m15_outbox_deliveries_1"),
+                     # v8 (V2 PREVIEW): three new tables, nothing existing
+                     ("table", "v2_preview"),
+                     ("table", "v2_preview_deliveries"),
+                     ("table", "v2_preview_control"),
+                     ("index", "idx_v2_preview_day"),
+                     ("index", "sqlite_autoindex_v2_preview_1"),
+                     ("index", "sqlite_autoindex_v2_preview_deliveries_1"),
+                     ("index", "sqlite_autoindex_v2_preview_control_1")}
     assert {k: v for k, v in objects_after.items() if k not in added} \
         == {k: v for k, v in objects_before.items()
             if k[1] != "schema_migrations"} | {
@@ -828,7 +836,7 @@ def test_v6_leaves_every_existing_object_and_value_untouched(
         assert con.execute("PRAGMA foreign_key_check").fetchall() == []
         assert con.execute(
             "SELECT version FROM schema_migrations "
-            "ORDER BY version DESC LIMIT 1").fetchone()[0] == 7
+            "ORDER BY version DESC LIMIT 1").fetchone()[0] == 8
     finally:
         con.close()
     # 4. Running it again changes nothing at all.

@@ -287,6 +287,17 @@ if STRATEGY_MODE not in ("LEGACY", "M15_ONLY"):
     STRATEGY_MODE = "LEGACY"
 
 M15_STRATEGY_ID = "M15_ONLY_V1"
+
+# Telegram publication switch. "V1" (default, nothing changes) or
+# "V1E1_PREVIEW": V1 still generates, registers and tracks its PAPER signals
+# (the forward sample), but sends NOTHING to Telegram; only the gated
+# "V1-E1 PREVIEW - PAPER ONLY" messages are sent. An unknown value falls back
+# to V1 so a typo can never silence or change the Production bot.
+PUBLISH_MODE = _env_str("PUBLISH_MODE", "V1").upper()
+if PUBLISH_MODE not in ("V1", "V1E1_PREVIEW"):
+    PUBLISH_MODE = "V1"
+V2_PREVIEW_MAX_PER_DAY = _env_int("V2_PREVIEW_MAX_PER_DAY", 4)
+V2_PREVIEW_STAND_DOWN = _env_bool("V2_PREVIEW_STAND_DOWN", False)
 M15_TIMEFRAME_MINUTES = 15
 
 # EMA200 needs history to settle; fewer closed 15m candles than this is

@@ -40,6 +40,8 @@ from forex_signal_engine import scan_forex_market
 from signal_engine_15m import scan_market_15m, scan_forex_market_15m
 from publish_15m import register_m15_signal
 import outbox_15m
+import preview_v2
+import signal_tracker as _tracker
 from notifications_15m import format_m15_signal, format_m15_delivery
 import signal_card
 
@@ -450,6 +452,12 @@ def format_event(event, now=None):
 # =========================================================
 
 async def broadcast(application, message):
+    if preview_v2.active():
+        # V1 is silent in V1E1_PREVIEW mode. Preview messages and their
+        # follow-ups use their own per-chat path, never this one.
+        logger.info("V1 broadcast suppressed (PUBLISH_MODE=V1E1_PREVIEW)")
+        return
+
     chat_ids = await asyncio.to_thread(get_subscribers)
 
     for chat_id in chat_ids:
@@ -627,6 +635,12 @@ async def send_m15_message(application, chat_id, message, still_timely):
 
 
 async def deliver_m15_signal(application, signal_id, market):
+    if preview_v2.active():
+        await asyncio.to_thread(outbox_15m.suppress, signal_id)
+
+        return {"status": "suppressed", "state": outbox_15m.SUPPRESSED,
+                "reason": outbox_15m.REASON_V1_DISABLED}
+
     async def send_one(chat_id, message, still_timely):
         return await send_m15_message(application, chat_id, message,
                                       still_timely)
@@ -645,6 +659,11 @@ async def deliver_m15_signal(application, signal_id, market):
 async def m15_outbox_job(context):
     """Finish what an interrupted process left in the outbox."""
     try:
+        if preview_v2.active():
+            # V1 never notifies in this mode: recovery would resend it.
+            await asyncio.to_thread(outbox_15m.suppress)
+            return
+
         ids = await asyncio.to_thread(outbox_15m.recover)
 
         for signal_id in ids:
@@ -656,6 +675,150 @@ async def m15_outbox_job(context):
 
     except Exception:
         logger.exception("M15 outbox job failed")
+
+
+# =========================================================
+# V1-E1 PREVIEW (PUBLISH_MODE=V1E1_PREVIEW): V1 is silent, only the preview sends
+# =========================================================
+
+async def send_preview_message(application, chat_id, text):
+    """One recipient. Returns an outcome of preview_v2 (never retried after
+    an unknown outcome, so no duplicate can result)."""
+    plain = False
+
+    for _ in range(3):
+        try:
+            if plain:
+                await application.bot.send_message(
+                    chat_id=chat_id, text=strip_tags(text))
+            else:
+                await application.bot.send_message(
+                    chat_id=chat_id, text=text, parse_mode="HTML")
+
+            return preview_v2.D_SENT
+
+        except RetryAfter as exc:
+            delay = getattr(exc, "retry_after", 1)
+
+            if isinstance(delay, timedelta):
+                delay = delay.total_seconds()
+
+            await asyncio.sleep(min(float(delay) + 1, 30))
+
+        except Forbidden:
+            await asyncio.to_thread(db.mark_subscriber_blocked, chat_id)
+
+            return preview_v2.D_BLOCKED
+
+        except Exception as exc:
+            if type(exc).__name__ == "BadRequest":
+                if not plain and "parse" in str(exc).lower():
+                    plain = True
+                    continue
+
+                return preview_v2.D_FAILED
+
+            logger.warning("V2 preview send outcome unknown: %s",
+                           type(exc).__name__)
+
+            return preview_v2.D_UNKNOWN
+
+    return preview_v2.D_FAILED
+
+
+async def deliver_preview(application, signal_id, text):
+    chat_ids = await asyncio.to_thread(get_subscribers)
+    todo = await asyncio.to_thread(
+        preview_v2.claim_deliveries, signal_id, chat_ids)
+    sent = 0
+
+    for chat_id in todo:
+        started = await asyncio.to_thread(
+            preview_v2.begin_delivery, signal_id, chat_id)
+
+        if not started:
+            continue
+
+        outcome = await send_preview_message(application, chat_id, text)
+        await asyncio.to_thread(
+            preview_v2.end_delivery, signal_id, chat_id, outcome)
+        sent += outcome == preview_v2.D_SENT
+        await asyncio.sleep(BROADCAST_DELAY_SECONDS)
+
+    return sent
+
+
+async def publish_v2_preview(application, signal, market, result):
+    """V1 is silenced (its outbox row only), then the V2 gate decides."""
+    signal_id = result["signal_id"]
+    await asyncio.to_thread(outbox_15m.suppress, signal_id)
+    verdict = await asyncio.to_thread(
+        preview_v2.decide, signal_id, result["prepared"], market,
+        pd.Timestamp(_tracker.utc_now()))
+
+    if verdict["decision"] != preview_v2.SEND:
+        logger.info("V2 preview %s %s signal %s silent: %s",
+                    market, signal.get("symbol"), signal_id,
+                    "; ".join(verdict["reasons"]) or verdict["decision"])
+        return verdict
+
+    sent = await deliver_preview(application, signal_id, verdict["text"])
+    logger.info("V2 preview %s %s signal %s sent to %s chat(s)",
+                market, signal.get("symbol"), signal_id, sent)
+
+    return verdict
+
+
+async def broadcast_events(application, events):
+    """Event messages. V1 mode: unchanged. V1E1_PREVIEW: V1 is silent; a
+    follow-up goes only to the chats that CONFIRMED (SENT) the preview of
+    that signal, labelled."""
+    for event in NOTIFICATION_GUARD.filter_new(events):
+        if not preview_v2.active():
+            await broadcast(application, format_event(event))
+            continue
+
+        try:
+            signal_id = (event.get("signal") or {}).get("id")
+            chats = [] if signal_id is None else await asyncio.to_thread(
+                preview_v2.sent_chats, signal_id)
+            text = preview_v2.event_text(event, format_event(event)) \
+                if chats else None
+
+        except Exception:
+            logger.exception("V2 preview follow-up could not be prepared")
+            chats, text = [], None
+
+        for chat_id in chats:
+            outcome = await send_preview_message(application, chat_id, text)
+
+            if outcome != preview_v2.D_SENT:
+                logger.info("V2 preview follow-up not delivered: %s",
+                            outcome)
+
+            await asyncio.sleep(BROADCAST_DELAY_SECONDS)
+
+
+async def v1e1preview_command(update, context):
+    """/v1e1preview [on|off|status]: the kill switch. Administrators only."""
+    if not users_authorized(update):
+        return
+
+    arg = (context.args[0].lower() if getattr(context, "args", None)
+           else "status")
+
+    if arg == "off":
+        await asyncio.to_thread(preview_v2.set_stand_down, True)
+    elif arg == "on":
+        await asyncio.to_thread(preview_v2.set_stand_down, False)
+
+    stood = await asyncio.to_thread(preview_v2.stand_down_active)
+    counts = await asyncio.to_thread(preview_v2.summary)
+    await update.message.reply_text(
+        "V1-E1 PREVIEW – PAPER ONLY\n"
+        f"Mode: {config.PUBLISH_MODE}\n"
+        f"Kill switch: {'ON (silent)' if stood else 'off'}\n"
+        f"Decisions: {counts or 'none'}")
 
 
 # =========================================================
@@ -772,6 +935,15 @@ async def publish_new_signals(application, signals, market):
                 "%s %s signal skipped: %s",
                 market, symbol, result["reason"],
             )
+            continue
+
+        if signal.get("strategy") == config.M15_STRATEGY_ID \
+                and preview_v2.active():
+            try:
+                await publish_v2_preview(
+                    application, signal, market, result)
+            except Exception:
+                logger.exception("V2 preview failed (V1 stays silent)")
             continue
 
         if signal.get("strategy") == config.M15_STRATEGY_ID:
@@ -1098,11 +1270,7 @@ async def crypto_monitor_job(context):
     try:
         events = await asyncio.to_thread(monitor_crypto_sync)
 
-        for event in NOTIFICATION_GUARD.filter_new(events):
-            await broadcast(
-                context.application,
-                format_event(event),
-            )
+        await broadcast_events(context.application, events)
 
     except Exception:
         logger.exception("Crypto monitor job failed")
@@ -1116,11 +1284,7 @@ async def forex_monitor_job(context):
     try:
         events = await asyncio.to_thread(monitor_forex_sync)
 
-        for event in NOTIFICATION_GUARD.filter_new(events):
-            await broadcast(
-                context.application,
-                format_event(event),
-            )
+        await broadcast_events(context.application, events)
 
     except Exception:
         logger.exception("Forex monitor job failed")
@@ -1953,6 +2117,12 @@ def main():
         CommandHandler("users", track_activity(users_command))
     )
 
+    if preview_v2.active():
+        # Kill switch of V1-E1 PREVIEW. Not registered in V1 mode (Production).
+        application.add_handler(
+            CommandHandler("v1e1preview", v1e1preview_command)
+        )
+
     # Not wrapped in track_activity: /export must not write to the database.
     application.add_handler(
         CommandHandler("export", export_command)
@@ -2007,6 +2177,7 @@ def main():
 
     logger.info("MarketScope starting (PAPER TRADING ONLY)...")
     logger.info("Strategy mode: %s", config.STRATEGY_MODE)
+    logger.info("Publish mode: %s", config.PUBLISH_MODE)
 
     if m15 and config.MAX_COST_TO_RISK is not None:
         logger.warning(

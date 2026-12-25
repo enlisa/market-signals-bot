@@ -466,7 +466,7 @@ def test_startup_command_python_main_py(tmp_path):
 
     assert r.returncode == 0, out
     assert "STUB run_polling called" in out
-    assert "Database migrated to v7" in out
+    assert "Database migrated to v8" in out
     assert "Backup verified" in out
     assert "Administrator commands restricted to 1 id(s)" in out
     assert TOKEN not in out and "td-key-123456" not in out
@@ -648,6 +648,8 @@ def test_environment_variable_names_are_backward_compatible():
         "M15_ENTRY_VALIDITY_MINUTES", "M15_MIN_REACTION_MINUTES",
         # Premium Signal Card kill switch (optional, default: card on).
         "M15_SIGNAL_CARD",
+        # V2 PREVIEW switch (default V1: nothing changes without it).
+        "PUBLISH_MODE", "V2_PREVIEW_MAX_PER_DAY", "V2_PREVIEW_STAND_DOWN",
     }
 
     assert existing <= names

@@ -61,6 +61,7 @@ SENDING = "SENDING"
 SENT = "SENT"
 CANCELLED = "CANCELLED"
 UNKNOWN = "UNKNOWN"
+SUPPRESSED = "SUPPRESSED"   # V1 publication disabled (PUBLISH_MODE=V2_PREVIEW)
 
 # delivery states
 D_PENDING = "PENDING"
@@ -483,6 +484,31 @@ def recover(now=None, stale_seconds=STALE_SENDING_SECONDS,
         return [r["signal_id"] for r in conn.execute(
             "SELECT signal_id FROM m15_outbox WHERE state = ? "
             "AND queued_at <= ? ORDER BY id", (QUEUED, queued_before))]
+
+
+REASON_V1_DISABLED = "v1_publication_disabled"
+
+
+def suppress(signal_id=None, now=None, path=None):
+    """
+    QUEUED -> SUPPRESSED: V1 does not notify. ONLY the notification row
+    changes. The signal in tracked_signals is NOT touched (no expiry, no
+    cancellation): it is still tracked like any paper signal, so the
+    forward sample stays complete. Without a signal_id every QUEUED row is
+    suppressed. Returns the number of rows changed.
+    """
+    db.ensure_ready(path)
+    now = _ts(now)
+    query = ("UPDATE m15_outbox SET state = ?, reason = ?, updated_at = ? "
+             "WHERE state = ?")
+    args = [SUPPRESSED, REASON_V1_DISABLED, _text(now), QUEUED]
+
+    if signal_id is not None:
+        query += " AND signal_id = ?"
+        args.append(signal_id)
+
+    with db.transaction(path) as conn:
+        return conn.execute(query, args).rowcount
 
 
 def counts(path=None):

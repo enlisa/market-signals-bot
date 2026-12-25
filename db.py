@@ -698,6 +698,52 @@ def _m7_m15_outbox(conn):
     )
 
 
+def _m8_v2_preview(conn):
+    """
+    V2 PREVIEW bookkeeping (PUBLISH_MODE=V2_PREVIEW). Additive: three new
+    tables, nothing existing is read, changed or copied.
+
+    v2_preview             one row per signal that was considered for the
+                           preview: decision, reasons, day (UTC) for the cap,
+                           source (which generator made the signal).
+    v2_preview_deliveries  one row per (signal, chat), at-most-once.
+    v2_preview_control     key/value (the kill switch).
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS v2_preview (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signal_id INTEGER NOT NULL UNIQUE,
+            symbol TEXT NOT NULL,
+            day TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            reasons TEXT,
+            decided_at TEXT NOT NULL,
+            source TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS v2_preview_deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signal_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            updated_at TEXT,
+            UNIQUE (signal_id, chat_id)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS v2_preview_control (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_v2_preview_day "
+        "ON v2_preview(day, decision)"
+    )
+
+
 MIGRATIONS = [
     (1, "baseline tables (create if not exists)", _m1_baseline),
     (2, "additive columns incl. signal_events.price/details",
@@ -711,6 +757,8 @@ MIGRATIONS = [
      _m6_m15_decisions),
     (7, "m15_outbox + m15_outbox_deliveries (M15_ONLY Telegram outbox, "
         "additive)", _m7_m15_outbox),
+    (8, "v2_preview tables (PUBLISH_MODE=V2_PREVIEW, additive)",
+     _m8_v2_preview),
 ]
 
 LATEST_VERSION = MIGRATIONS[-1][0]

@@ -807,6 +807,9 @@ def test_v7_only_adds_the_two_outbox_tables(tmp_db, monkeypatch):
         tmp_db, "SELECT name FROM sqlite_master")}
     names_before = objects()
 
+    # v7 in isolation (later migrations are covered by their own tests)
+    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:7])
+    monkeypatch.setattr(db, "LATEST_VERSION", 7)
     report = db.migrate(tmp_db)
 
     assert report["applied"] == [7] and report["backup"]

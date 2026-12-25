@@ -144,5 +144,6 @@ def test_every_command_has_exactly_one_handler_and_export_is_unwrapped(
     names = re.findall(r'CommandHandler\(\s*"(\w+)"', src)
     assert sorted(names) == sorted(set(names))
     assert set(names) == {"start", "status", "scan", "scanforex",
-                          "testforex", "performance", "users", "export"}
+                          "testforex", "performance", "users", "export",
+                        "v1e1preview"}
     assert 'CommandHandler("export", export_command)' in src
