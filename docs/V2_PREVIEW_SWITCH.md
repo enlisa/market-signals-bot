@@ -100,8 +100,14 @@ volume at start-up is the real safeguard.
 
 - Files touched: `config.py`, `db.py`, `main.py`, `outbox_15m.py`,
   `research_v2/telegram_v2.py` (`Policy.preview`), new `preview_v2.py`,
-  new `tests/test_v2_preview.py`, five existing test files whose pinned facts
-  changed (migration version 8, env variable names, command list).
+  new `tests/test_v2_preview.py`, six existing test files whose pinned facts
+  changed (migration version 8, env variable names, command list, the v7
+  migration test now isolates v7).
+- The Test branch (from `ddbc9de`, which has no `research_v2` package) also
+  carries `research_v2/__init__.py`, `research_v2/telegram_v2.py` (standard
+  library only: `Policy`, `gate`, `publish_gated`, `validate`) and its test
+  file `tests/test_research_v2_telegram.py`. No other research module, no
+  candle data and no registry file goes to Test.
 - Not touched: strategy, entry rules, indicators, cost model, signal engine,
   tracker, pre-registration criteria, collector, candle data, final-run code.
 - Production runs `main` of the same repository from another Railway project.

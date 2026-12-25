@@ -52,8 +52,18 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(tg.validate(good(fee_cost_to_risk=None)))
         self.assertTrue(tg.validate(good(fee_cost_to_risk=float("nan"))))
 
+    def test_frozen_threshold_is_the_preregistered_value(self):
+        # Always: the value frozen in pre-registration v2 (criteria sha256
+        # 1e7154dc...ec80) is 0.25.
+        self.assertEqual(tg.FROZEN_MAX_FEE_COST_TO_RISK, 0.25)
+
     def test_frozen_threshold_matches_criteria(self):
-        from research_v2 import phase2
+        # Needs the pre-registration code, which only the research branch
+        # carries (the Test branch deploys no research module but this one).
+        try:
+            from research_v2 import phase2
+        except ImportError:
+            self.skipTest("research_v2.phase2 is not on this branch")
 
         self.assertEqual(
             tg.FROZEN_MAX_FEE_COST_TO_RISK,
